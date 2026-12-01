@@ -123,8 +123,8 @@ async fn lineage_relations_and_parents_are_preserved() -> anyhow::Result<()> {
 
     // A gateway reset starts the chat over in a fresh context: a main-scope
     // session that default search covers, with no canonical parent (a rotation
-    // is not lineage, spec.md 4.5), so erase and resume leave its predecessor
-    // alone. The raw pointer stays in options.
+    // is not lineage, spec.md 4.5), so resuming its predecessor does not pull
+    // it in. The raw pointer stays in options.
     let reset = store.get_session("sess-reset").await?.expect("reset");
     assert_eq!(reset.session.parent_session_id, None);
     assert_eq!(

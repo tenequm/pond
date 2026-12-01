@@ -605,7 +605,9 @@ fn classify(conn: &Connection, row: &Value) -> (Option<Relation>, String) {
 /// this parent: a compression continuation inherits its parent's
 /// `model_config` verbatim, so a marker naming another row is inherited, not a
 /// fork (hermes's `_non_continuation_child_sql`). A `_reset_from` marker wins
-/// over a stray `_delegate_from`, as hermes's own open-time heal decides.
+/// over a stray `_delegate_from`, as hermes's own open-time heal decides. A
+/// delegate spawned before its parent was compressed is still a spawn, not a
+/// continuation of that compression.
 fn child_relation(row: &Value, parent_id: &str, parent: Option<ParentRow>) -> Relation {
     let config = model_config(row);
     let names_parent = |key: &str| fork_marker(&config, key) == Some(parent_id);
@@ -614,6 +616,8 @@ fn child_relation(row: &Value, parent_id: &str, parent: Option<ParentRow>) -> Re
         Relation::Branch
     } else if names_parent("_reset_from") || is_legacy_reset_child(row, &config, parent.as_ref()) {
         Relation::Reset
+    } else if names_parent("_delegate_from") {
+        Relation::Spawn
     } else if parent_end == Some("compression") {
         Relation::Compaction
     } else {
@@ -1641,7 +1645,8 @@ mod tests {
                 ('r-ended', 'telegram', 'tg:1', 2.0, 'p-reset', '{"_reset_from":"p-reset"}', 'compression'),
                 ('r-cont', 'telegram', 'tg:1', 3.0, 'r-ended', '{"_reset_from":"p-reset"}', NULL),
                 ('b-ended', 'telegram', 'tg:1', 2.0, 'p-root', '{"_branched_from":"p-root"}', 'compression'),
-                ('b-cont', 'telegram', 'tg:1', 3.0, 'b-ended', '{"_branched_from":"p-root"}', NULL);
+                ('b-cont', 'telegram', 'tg:1', 3.0, 'b-ended', '{"_branched_from":"p-root"}', NULL),
+                ('d-of-compressed', 'subagent', NULL, 3.0, 'b-ended', '{"_delegate_from":"b-ended"}', NULL);
             "#,
         )
         .unwrap();
@@ -1688,6 +1693,11 @@ mod tests {
             check("b-cont"),
             compaction,
             "a compaction successor of a branch inherits _branched_from naming the grandparent",
+        );
+        assert_eq!(
+            check("d-of-compressed"),
+            spawn,
+            "a delegate of a later-compressed parent is a spawn, not a continuation",
         );
 
         let session = |id: &str| {
