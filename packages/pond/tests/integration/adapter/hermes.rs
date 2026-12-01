@@ -85,7 +85,8 @@ async fn full_fixture_ingest_counts_and_is_searchable() -> anyhow::Result<()> {
 }
 
 /// Lineage: `parent_session_id` is carried verbatim and the `relation` tag in
-/// `options.hermes` distinguishes the four hermes edge kinds.
+/// `options.hermes` distinguishes the hermes edge kinds; a gateway reset is
+/// tagged but carries no canonical parent.
 #[tokio::test(flavor = "multi_thread")]
 async fn lineage_relations_and_parents_are_preserved() -> anyhow::Result<()> {
     let (store, _guard) = ingest(Path::new(FIXTURE_ROOT)).await?;
@@ -120,15 +121,22 @@ async fn lineage_relations_and_parents_are_preserved() -> anyhow::Result<()> {
     assert_eq!(relation(&sub).as_deref(), Some("spawn"));
     assert_eq!(sub.session.source_agent, "hermes/subagent");
 
-    // A gateway reset continues the same chat in a new session, so it stays
-    // in the main scope that default search covers.
+    // A gateway reset starts the chat over in a fresh context: a main-scope
+    // session that default search covers, with no canonical parent (a rotation
+    // is not lineage, spec.md 4.5), so erase and resume leave its predecessor
+    // alone. The raw pointer stays in options.
     let reset = store.get_session("sess-reset").await?.expect("reset");
+    assert_eq!(reset.session.parent_session_id, None);
     assert_eq!(
-        reset.session.parent_session_id.as_deref(),
-        Some("sess-comp")
+        reset.session.options["hermes"]["parent_session_id"],
+        "sess-comp"
     );
     assert_eq!(relation(&reset).as_deref(), Some("reset_successor"));
     assert_eq!(reset.session.source_agent, "hermes");
+    assert!(
+        store.child_sessions("sess-comp").await?.is_empty(),
+        "the reset predecessor has no child sessions",
+    );
     Ok(())
 }
 

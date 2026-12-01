@@ -22,15 +22,20 @@
 //! `cwd`, else `source` (`source` is NOT NULL, so a value always resolves) -
 //! every component a verbatim source field routed through the seam.
 //! `source_agent` = `hermes`, `hermes/cron` (for `source='cron'`), or
-//! `hermes/subagent` (delegate/spawn children). Compression-fork, branch and
-//! gateway-reset children stay plain `hermes` (they are the user's own chat).
+//! `hermes/subagent` (delegate/spawn children). Compression-fork and branch
+//! children, and gateway-reset sessions, stay plain `hermes` (they are the
+//! user's own chat).
 //!
-//! Lineage (plan 3.1): `parent_session_id` verbatim, plus a `relation` tag in
-//! `options.hermes` derived from the parent's `end_reason` and the child's
-//! `model_config` fork markers (`_branched_from`, `_reset_from`) - `branch`,
-//! `reset_successor`, `compaction_successor`, or `spawn` (hermes's own
-//! un-conflated edge kinds, `persistence/sqlite/_schema_ddl.py`).
-//! `parent_message_id` stays `None` (hermes tracks no cut point).
+//! Lineage (plan 3.1): a `relation` tag in `options.hermes` derived from the
+//! parent's `end_reason` and the child's `model_config` fork markers
+//! (`_branched_from`, `_reset_from`) - `branch`, `compaction_successor`,
+//! `spawn`, or `reset_successor` (hermes's own un-conflated edge kinds,
+//! `persistence/sqlite/_schema_ddl.py`). The first three carry
+//! `parent_session_id` verbatim. A `reset_successor` (the gateway's `/new`,
+//! idle or daily reset) carries none: it starts a fresh context, a rotation
+//! spec.md 4.5 says is not lineage, as for openclaw rollovers. Its raw pointer
+//! stays in `options.hermes`. `parent_message_id` stays `None` (hermes tracks
+//! no cut point).
 //!
 //! Content encoding (`_decode_content`, `hermes_state.py` ~5567): `content` is a
 //! plain string OR a JSON payload prefixed with the sentinel `"\x00json:"` (a NUL
@@ -554,6 +559,12 @@ impl Relation {
             Self::Reset => "reset_successor",
         }
     }
+
+    /// A gateway reset rotates the chat into a fresh context, which spec.md 4.5
+    /// says is not lineage, so it gets no canonical parent pointer.
+    fn is_lineage(self) -> bool {
+        !matches!(self, Self::Reset)
+    }
 }
 
 /// The parent `end_reason`s at which hermes's gateway starts a fresh session
@@ -661,9 +672,9 @@ fn build_session(
     created_at: DateTime<Utc>,
 ) -> Session {
     let project = session_project(row, session_id);
-    let parent_session_id = row
-        .get("parent_session_id")
-        .and_then(Value::as_str)
+    let parent_session_id = relation
+        .filter(|relation| relation.is_lineage())
+        .and(row.get("parent_session_id").and_then(Value::as_str))
         .map(ToOwned::to_owned);
 
     let mut hermes = row.as_object().cloned().unwrap_or_default();
@@ -1677,6 +1688,26 @@ mod tests {
             check("b-cont"),
             compaction,
             "a compaction successor of a branch inherits _branched_from naming the grandparent",
+        );
+
+        let session = |id: &str| {
+            let row = fetch_session_row(&conn, id).unwrap().unwrap();
+            let (relation, agent) = classify(&conn, &row);
+            build_session(id, &row, relation, agent, DateTime::UNIX_EPOCH)
+        };
+        let reset_session = session("c-reset");
+        assert_eq!(
+            reset_session.parent_session_id, None,
+            "a gateway reset is a rotation, not lineage (spec.md 4.5)",
+        );
+        assert_eq!(
+            reset_session.options["hermes"]["parent_session_id"], "p-reset",
+            "the raw pointer survives in options",
+        );
+        assert_eq!(
+            session("r-cont").parent_session_id.as_deref(),
+            Some("r-ended"),
+            "a compaction successor of a reset child keeps its parent",
         );
     }
 

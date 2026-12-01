@@ -439,13 +439,14 @@ sample tree.
     `sess-delegate-parent` + `sess-sub` a delegate spawn pair
     (`model_config._delegate_from`), `sess-reset` a gateway reset successor
     (parent `sess-comp` ended `end_reason='session_reset'`, child carries
-    `model_config._reset_from`), and `sess-cron` a `source='cron'` session.
+    `model_config._reset_from`; ingested with no canonical parent, since a
+    rotation is not lineage), and `sess-cron` a `source='cron'` session.
   - `profiles/coder/state.db` - 1 session / 2 messages: a `source='cli'` session
     with no gateway routing, so its `project` falls back to `cwd`.
 - Exercised by the `hermes` adapter: the integration suite
   (`tests/integration/adapter/hermes.rs`) ingests both DBs through a real
   `Store` (8 sessions) and asserts source_agent taxonomy
-  (`hermes` / `hermes/subagent` / `hermes/cron`), the four lineage relations,
+  (`hermes` / `hermes/subagent` / `hermes/cron`), the four relation tags,
   project derivation, multimodal + tool part survival, searchability, and
   additive re-sync freshness via the rowmap oracle.
 
