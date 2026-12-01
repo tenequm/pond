@@ -22,14 +22,15 @@
 //! `cwd`, else `source` (`source` is NOT NULL, so a value always resolves) -
 //! every component a verbatim source field routed through the seam.
 //! `source_agent` = `hermes`, `hermes/cron` (for `source='cron'`), or
-//! `hermes/subagent` (delegate/spawn children). Compression-fork and branch
-//! children stay plain `hermes` (they ARE the conversation continuing).
+//! `hermes/subagent` (delegate/spawn children). Compression-fork, branch and
+//! gateway-reset children stay plain `hermes` (they are the user's own chat).
 //!
 //! Lineage (plan 3.1): `parent_session_id` verbatim, plus a `relation` tag in
 //! `options.hermes` derived from the parent's `end_reason` and the child's
-//! `model_config._branched_from` marker - `branch`, `compaction_successor`, or
-//! `spawn` (hermes's own un-conflated edge kinds, `hermes_state.py` lines
-//! 74-103). `parent_message_id` stays `None` (hermes tracks no cut point).
+//! `model_config` fork markers (`_branched_from`, `_reset_from`) - `branch`,
+//! `reset_successor`, `compaction_successor`, or `spawn` (hermes's own
+//! un-conflated edge kinds, `persistence/sqlite/_schema_ddl.py`).
+//! `parent_message_id` stays `None` (hermes tracks no cut point).
 //!
 //! Content encoding (`_decode_content`, `hermes_state.py` ~5567): `content` is a
 //! plain string OR a JSON payload prefixed with the sentinel `"\x00json:"` (a NUL
@@ -513,15 +514,25 @@ fn fetch_messages(conn: &Connection, session_id: &str) -> Result<Vec<Value>, Ada
         .map_err(|error| db_error(Path::new("messages"), "read message row", &error))
 }
 
-/// The parent's `end_reason`, used to classify a child's lineage. Absent parent
-/// row / column -> `None` (degrades to a `spawn` classification).
-fn parent_end_reason(conn: &Connection, parent_id: &str) -> Option<String> {
+/// The parent columns a child's lineage classification reads.
+struct ParentRow {
+    end_reason: Option<String>,
+    session_key: Option<String>,
+}
+
+/// The parent's lineage columns. An absent parent row reads `None`, which
+/// degrades the child to a `spawn` classification.
+fn parent_row(conn: &Connection, parent_id: &str) -> Option<ParentRow> {
     let mut stmt = conn
-        .prepare_cached("SELECT end_reason FROM sessions WHERE id = ?1")
+        .prepare_cached("SELECT end_reason, session_key FROM sessions WHERE id = ?1")
         .ok()?;
-    stmt.query_row([parent_id], |row| row.get::<_, Option<String>>(0))
-        .ok()
-        .flatten()
+    stmt.query_row([parent_id], |row| {
+        Ok(ParentRow {
+            end_reason: row.get(0)?,
+            session_key: row.get(1)?,
+        })
+    })
+    .ok()
 }
 
 // -- Session construction ---------------------------------------------------
@@ -531,6 +542,7 @@ enum Relation {
     Compaction,
     Spawn,
     Branch,
+    Reset,
 }
 
 impl Relation {
@@ -539,33 +551,33 @@ impl Relation {
             Self::Compaction => "compaction_successor",
             Self::Spawn => "spawn",
             Self::Branch => "branch",
+            Self::Reset => "reset_successor",
         }
     }
 }
 
+/// The parent `end_reason`s at which hermes's gateway starts a fresh session
+/// for the same chat (`_RESET_END_REASONS`, `persistence/sqlite/_schema_ddl.py`).
+/// Read only for reset children written before hermes stamped `_reset_from`.
+const LEGACY_RESET_END_REASONS: &[&str] = &[
+    "session_reset",
+    "session_switch",
+    "idle",
+    "daily",
+    "suspended",
+    "resume_pending_expired",
+];
+
 /// Derive the lineage relation + `source_agent` from the session row and its
-/// parent (`hermes_state.py` lines 74-103): a `_branched_from` marker or a
-/// parent that ended `end_reason='branched'` is a `/branch`; a parent that ended
-/// `end_reason='compression'` is a compaction successor; any other parented row
-/// is a delegate/subagent spawn. `source='cron'` overrides to `hermes/cron`;
-/// only spawns become `hermes/subagent` - branch and compaction children ARE the
-/// conversation continuing, so they stay plain `hermes`.
+/// parent. `source='cron'` overrides to `hermes/cron`; only spawns become
+/// `hermes/subagent` - every other kind is the user's own chat, so it stays
+/// plain `hermes`.
 fn classify(conn: &Connection, row: &Value) -> (Option<Relation>, String) {
     let source = row.get("source").and_then(Value::as_str);
     let relation = row
         .get("parent_session_id")
         .and_then(Value::as_str)
-        .map(|parent_id| {
-            let parent_end = parent_end_reason(conn, parent_id);
-            let branched_marker = model_config_has(row, "_branched_from");
-            if branched_marker || parent_end.as_deref() == Some("branched") {
-                Relation::Branch
-            } else if parent_end.as_deref() == Some("compression") {
-                Relation::Compaction
-            } else {
-                Relation::Spawn
-            }
-        });
+        .map(|parent_id| child_relation(row, parent_id, parent_row(conn, parent_id)));
     let source_agent = if source == Some("cron") {
         format!("{NAME}/cron")
     } else if matches!(relation, Some(Relation::Spawn)) {
@@ -576,13 +588,69 @@ fn classify(conn: &Connection, row: &Value) -> (Option<Relation>, String) {
     (relation, source_agent)
 }
 
-/// Whether the session's `model_config` JSON carries `key` as a non-null value.
-fn model_config_has(row: &Value, key: &str) -> bool {
+/// hermes's own edge kinds (`_BRANCH_CHILD_SQL`, `_RESET_CHILD_SQL` and
+/// `_COMPRESSION_CHILD_SQL` in `persistence/sqlite/_schema_ddl.py`), with any
+/// other parented row a delegate spawn. A fork marker counts only when it names
+/// this parent: a compression continuation inherits its parent's
+/// `model_config` verbatim, so a marker naming another row is inherited, not a
+/// fork (hermes's `_non_continuation_child_sql`). A `_reset_from` marker wins
+/// over a stray `_delegate_from`, as hermes's own open-time heal decides.
+fn child_relation(row: &Value, parent_id: &str, parent: Option<ParentRow>) -> Relation {
+    let config = model_config(row);
+    let names_parent = |key: &str| fork_marker(&config, key) == Some(parent_id);
+    let parent_end = parent.as_ref().and_then(|p| p.end_reason.as_deref());
+    if names_parent("_branched_from") || parent_end == Some("branched") {
+        Relation::Branch
+    } else if names_parent("_reset_from") || is_legacy_reset_child(row, &config, parent.as_ref()) {
+        Relation::Reset
+    } else if parent_end == Some("compression") {
+        Relation::Compaction
+    } else {
+        Relation::Spawn
+    }
+}
+
+/// hermes's pre-marker reset heuristic (`_legacy_reset_child_sql`): the parent
+/// ended at a reset boundary and the child rides the parent's exact non-empty
+/// `session_key`. A `_delegate_from` marker rules it out: hermes's v16
+/// migration back-tagged pre-marker delegate rows with it.
+fn is_legacy_reset_child(
+    row: &Value,
+    config: &Map<String, Value>,
+    parent: Option<&ParentRow>,
+) -> bool {
+    let Some(parent) = parent else {
+        return false;
+    };
+    let child_key = row
+        .get("session_key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty());
+    fork_marker(config, "_delegate_from").is_none()
+        && parent
+            .end_reason
+            .as_deref()
+            .is_some_and(|reason| LEGACY_RESET_END_REASONS.contains(&reason))
+        && child_key.is_some()
+        && child_key == parent.session_key.as_deref()
+}
+
+/// The session's `model_config` object; absent or undecodable reads empty, as
+/// hermes's own reader does.
+fn model_config(row: &Value) -> Map<String, Value> {
     row.get("model_config")
         .and_then(Value::as_str)
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|cfg| cfg.get(key).cloned())
-        .is_some_and(|value| !value.is_null())
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+/// A fork marker as hermes reads it: a non-blank string, trimmed.
+fn fork_marker<'a>(config: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    config
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 fn build_session(
@@ -1540,6 +1608,75 @@ mod tests {
             check("c-marker"),
             (Some("branch"), "hermes".to_owned()),
             "the _branched_from marker classifies a branch even when the parent did not end 'branched'",
+        );
+    }
+
+    #[test]
+    fn gateway_resets_and_inherited_markers_classify_by_the_parent() {
+        let temp = TempDir::new().unwrap();
+        let conn = create_db(&temp.path().join("state.db"));
+        conn.execute_batch(
+            r#"
+            INSERT INTO sessions (id, source, session_key, started_at, end_reason) VALUES
+                ('p-reset', 'telegram', 'tg:1', 1.0, 'session_reset'),
+                ('p-idle', 'telegram', 'tg:1', 1.0, 'idle'),
+                ('p-root', 'telegram', 'tg:1', 1.0, NULL);
+            INSERT INTO sessions (id, source, session_key, started_at, parent_session_id, model_config, end_reason) VALUES
+                ('c-reset', 'telegram', 'tg:1', 2.0, 'p-reset', '{"_reset_from":"p-reset"}', NULL),
+                ('c-reset-stray', 'telegram', 'tg:1', 2.0, 'p-reset', '{"_reset_from":"p-reset","_delegate_from":"p-reset"}', NULL),
+                ('c-idle-legacy', 'telegram', 'tg:1', 2.0, 'p-idle', NULL, NULL),
+                ('c-idle-other-key', 'telegram', 'tg:2', 2.0, 'p-idle', NULL, NULL),
+                ('c-idle-delegate', 'telegram', 'tg:1', 2.0, 'p-idle', '{"_delegate_from":"p-idle"}', NULL),
+                ('r-ended', 'telegram', 'tg:1', 2.0, 'p-reset', '{"_reset_from":"p-reset"}', 'compression'),
+                ('r-cont', 'telegram', 'tg:1', 3.0, 'r-ended', '{"_reset_from":"p-reset"}', NULL),
+                ('b-ended', 'telegram', 'tg:1', 2.0, 'p-root', '{"_branched_from":"p-root"}', 'compression'),
+                ('b-cont', 'telegram', 'tg:1', 3.0, 'b-ended', '{"_branched_from":"p-root"}', NULL);
+            "#,
+        )
+        .unwrap();
+
+        let check = |id: &str| {
+            let row = fetch_session_row(&conn, id).unwrap().unwrap();
+            let (relation, agent) = classify(&conn, &row);
+            (relation.map(Relation::tag), agent)
+        };
+        let reset = (Some("reset_successor"), "hermes".to_owned());
+        let spawn = (Some("spawn"), "hermes/subagent".to_owned());
+        let compaction = (Some("compaction_successor"), "hermes".to_owned());
+        assert_eq!(
+            check("c-reset"),
+            reset,
+            "a _reset_from marker naming the parent"
+        );
+        assert_eq!(
+            check("c-reset-stray"),
+            reset,
+            "_reset_from outranks a stray _delegate_from"
+        );
+        assert_eq!(
+            check("c-idle-legacy"),
+            reset,
+            "a pre-marker child on the parent's session_key after an idle reset",
+        );
+        assert_eq!(
+            check("c-idle-other-key"),
+            spawn,
+            "the legacy rule needs the parent's exact session_key",
+        );
+        assert_eq!(
+            check("c-idle-delegate"),
+            spawn,
+            "a delegate marker rules out the legacy rule"
+        );
+        assert_eq!(
+            check("r-cont"),
+            compaction,
+            "a compaction successor of a reset child inherits _reset_from naming the grandparent",
+        );
+        assert_eq!(
+            check("b-cont"),
+            compaction,
+            "a compaction successor of a branch inherits _branched_from naming the grandparent",
         );
     }
 

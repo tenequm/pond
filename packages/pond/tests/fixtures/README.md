@@ -429,7 +429,7 @@ sample tree.
 - Samples: FULLY SYNTHETIC (the hermes runtime is inherently personal, so no
   real capture is committed). Two DBs built from the verbatim SCHEMA_VERSION-23
   DDL (the same schema the adapter unit tests embed):
-  - `state.db` - 6 sessions / 18 messages. `sess-root` is a telegram
+  - `state.db` - 7 sessions / 20 messages. `sess-root` is a telegram
     conversation that exercises a reasoning column, a tool call + tool-result
     pair (`weather`), a `\x00json:` multimodal user message (text + image_url),
     and a compaction tail (a pre-compaction turn flipped to `active=0,
@@ -437,13 +437,15 @@ sample tree.
     successor (parent `sess-root` ended `end_reason='compression'`),
     `sess-branch` a `/branch` child (`model_config._branched_from` marker),
     `sess-delegate-parent` + `sess-sub` a delegate spawn pair
-    (`model_config._delegate_from`), and `sess-cron` a `source='cron'` session.
+    (`model_config._delegate_from`), `sess-reset` a gateway reset successor
+    (parent `sess-comp` ended `end_reason='session_reset'`, child carries
+    `model_config._reset_from`), and `sess-cron` a `source='cron'` session.
   - `profiles/coder/state.db` - 1 session / 2 messages: a `source='cli'` session
     with no gateway routing, so its `project` falls back to `cwd`.
 - Exercised by the `hermes` adapter: the integration suite
   (`tests/integration/adapter/hermes.rs`) ingests both DBs through a real
-  `Store` (7 sessions) and asserts source_agent taxonomy
-  (`hermes` / `hermes/subagent` / `hermes/cron`), the three lineage relations,
+  `Store` (8 sessions) and asserts source_agent taxonomy
+  (`hermes` / `hermes/subagent` / `hermes/cron`), the four lineage relations,
   project derivation, multimodal + tool part survival, searchability, and
   additive re-sync freshness via the rowmap oracle.
 
