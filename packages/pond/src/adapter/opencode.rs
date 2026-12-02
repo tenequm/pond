@@ -58,8 +58,8 @@ use crate::{
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYield, AdapterYieldStream, DiscoverFuture, Env,
-    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_id, compact_json,
-    config_path,
+    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_source_order,
+    compact_json, config_path,
     extract::{Extracted, extract_str, json_or_string},
     jsonl::{RECORD_CAP, parse_bounded},
     part_id, part_ordinal, raw_record, source_options,
@@ -2399,7 +2399,7 @@ fn serialize_native(
 
     // Deterministic order: timestamp, then id (peers use the shared comparator).
     let mut ordered = session.messages.clone();
-    ordered.sort_by(by_timestamp_then_id);
+    ordered.sort_by(by_timestamp_then_source_order);
 
     let mut messages = Vec::with_capacity(ordered.len());
     for message in &ordered {
@@ -2616,7 +2616,7 @@ fn serialize_foreign(
 
     // Deterministic order: timestamp, then id (peers use the shared comparator).
     let mut ordered = session.messages.clone();
-    ordered.sort_by(by_timestamp_then_id);
+    ordered.sort_by(by_timestamp_then_source_order);
 
     let mut messages = Vec::with_capacity(ordered.len());
     for message in &ordered {
@@ -2831,7 +2831,7 @@ mod tests {
     /// session, derived INDEPENDENTLY from the fixture tree files (session json +
     /// message/ + part/ files) - not from any production serializer internal.
     /// Mirrors the DB conformance test's derive-from-raw approach: message order
-    /// matches the serializer's `by_timestamp_then_id` (time.created, then id),
+    /// matches the serializer's `by_timestamp_then_source_order` (time.created, then id),
     /// parts stay in id/filename order, and every leaf is bounded via
     /// `extract_raw_record` (identity on the small fixture, faithful in general).
     fn expected_envelope_from_tree(tree_base: &std::path::Path, session_id: &str) -> Value {

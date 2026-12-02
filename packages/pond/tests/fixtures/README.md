@@ -14,7 +14,8 @@ opencode V2 `v2/opencode.db` captured 2026-10-12 from opencode 1.19.0 and
 transcripts captured 2026-08-24 from letta-code 0.30.30; grok-build sessions
 captured 2026-08-24 from grok-build 1.0.5; agy conversations captured
 2026-09-10 from agy 1.2.0 and its ACP server; devin session stores
-captured 2026-09-26, 2026-09-28 and 2026-09-29 from devin 3000.11.3).
+captured 2026-09-26, 2026-09-28 and 2026-09-29 from devin 3000.11.3;
+claude_code Code Mode sessions captured 2026-12-01 from Claude Code 2.1.334).
 
 ## Why
 
@@ -255,6 +256,55 @@ sample tree.
   `native_restore_is_value_equal_to_the_windows_capture` unit test in
   `src/adapter/claude_code.rs`; the `projects/` conformance census stays 13
   sessions.
+- `code-mode-projects/` is a separate root holding two sandboxed self-captures
+  of Code Mode (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`), taken 2026-12-01 from
+  Claude Code 2.1.334 on Haiku 5.5: 3 sessions, so the `projects/` census is
+  untouched. In Code Mode the model writes JavaScript that calls the tools, and
+  the transcript changes shape:
+  - a `{"type":"repl-mode","replMode":true}` record pins the session to the
+    mode - Claude Code refuses to resume it with the mode off. It has no `uuid`
+    or `timestamp` and is re-appended with the other trailing metadata rows;
+  - each script is an ordinary `REPL` tool call (`input.code`), its result a
+    `<repl-output>` wrapper with `toolUseResult` `{code, result, stdout, stderr,
+    toolsUsed}`;
+  - every call a script makes is also written as its own assistant / user row
+    pair under the usual tool name, flagged `isVirtual: true` with
+    `message.model: "<synthetic>"`. A successful pair's `tool_result.content` is
+    `""` and its output lives only in the row's `toolUseResult`; a failed one
+    keeps its text in `content`.
+
+  The two surfaces differ, which is why both are here.
+  `-private-tmp-cc-codemode-fixture-work/959e5466...` is headless
+  (`claude -p` under an SDK entrypoint, one prompt): script-call ids start
+  `toolu_cc_`, the rows carry `ranByToolUseId` naming their `REPL` call, and
+  each is journalled again as a uuid-less `host-row` record. Census (90 rows):
+  ai-title 3, api-request 3, api-request-blob 6, api-request-shape 1,
+  assistant 5, assistant (isVirtual) 7, atis-latch 4, attachment 19,
+  cost-state 1, host-row 14, last-prompt 4, queue-operation 2, repl-mode 4,
+  session-owner 4, tools-used 3, user 3, user (isVirtual) 7.
+  `-private-tmp-cc-codemode-fixture-tui-work/cd321749...` is interactive (the
+  TUI driven under tmux, three prompts, the last starting a subagent from a
+  script): script-call ids start `repl_`, there is no `ranByToolUseId` and no
+  `host-row`. Census (139 rows): ai-title 4, api-request 6,
+  api-request-blob 10, api-request-shape 1, assistant 8,
+  assistant (isVirtual) 7, atis-latch 5, attachment 19, cost-state 2,
+  data-flow-records 16, file-history-delta 1, file-history-snapshot 5,
+  last-prompt 5, mode 5, permission-mode 5, queue-operation 8, repl-mode 5,
+  session-owner 5, system 4, tools-used 5, user 6, user (isVirtual) 7. Its
+  subagent (`subagents/agent-ae1b7855e6d014ae1.jsonl`, 33 rows) has no
+  `repl-mode` record of its own, and its `.meta.json` links back twice:
+  `toolUseId` is the script's `Agent` call, `enclosingToolUseId` the `REPL` call
+  that ran it. Census: api-request 2, api-request-blob 5, api-request-shape 1,
+  assistant 3, assistant (isVirtual) 2, attachment 13, data-flow-records 3,
+  user 2, user (isVirtual) 2.
+
+  Born in a throwaway `HOME`, so the cwd and prompts are neutral. Two things the
+  subscription login put there were replaced: the account email
+  (`user@example.com`) and the `session-owner` account / organization UUIDs
+  (`00000000-0000-4000-8000-00000000000a` / `...0b`). Every string over 300
+  characters in an `attachment` or `api-request*` row (system prompt, tool
+  schemas, skill listings) is a `<redacted: N chars of ...>` marker. Consumers:
+  the `code_mode_capture_*` tests in `tests/integration/adapter/claude_code.rs`.
 
 ### claude_managed_agents (Anthropic API Managed Agents)
 

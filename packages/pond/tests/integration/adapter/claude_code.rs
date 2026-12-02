@@ -4,6 +4,7 @@ use pond::{
     adapter::{AdapterFactory, ClaudeCodeAdapter, ClaudeCodeFactory, RestoreFidelity},
     handlers::{SyncEvent, SyncStatus, ingest_adapter},
     sessions::Store,
+    wire::PartKind,
 };
 use tempfile::TempDir;
 
@@ -37,6 +38,117 @@ async fn a_second_sync_skips_every_unchanged_session() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn native_restore_round_trips_parents_and_subagents_through_reingest() -> anyhow::Result<()> {
     conformance().assert_round_trip().await
+}
+
+/// Real Code Mode captures, one headless and one interactive with a subagent
+/// (fixture README, "Code Mode").
+const CODE_MODE_FIXTURES: &str = "tests/fixtures/adapter/claude_code/code-mode-projects";
+
+const CODE_MODE_INTERACTIVE_SESSION: &str = "cd321749-1dca-4978-a9f5-7b109f79eac9";
+const CODE_MODE_HEADLESS_SESSION: &str = "959e5466-b5bb-46aa-a6f9-cb0a10c3d26c";
+const CODE_MODE_CHILD_SUFFIX: &str = "agent-ae1b7855e6d014ae1";
+
+fn code_mode_conformance() -> Conformance<'static> {
+    Conformance {
+        factory: &ClaudeCodeFactory,
+        fixture_root: Path::new(CODE_MODE_FIXTURES),
+        // The headless session, the interactive session, and its one subagent.
+        expected_sessions: 3,
+        resync_rereads: &[],
+        round_trip: RoundTrip::Reingest { downgraded: &[] },
+        config: path_config,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_mode_capture_ingest_counts_and_is_searchable() -> anyhow::Result<()> {
+    code_mode_conformance()
+        .assert_ingest_counts_and_searchable()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_mode_capture_second_sync_skips_every_unchanged_session() -> anyhow::Result<()> {
+    code_mode_conformance().assert_resync_is_noop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_mode_capture_native_restore_round_trips_through_reingest() -> anyhow::Result<()> {
+    code_mode_conformance().assert_round_trip().await
+}
+
+/// A Code Mode session is one `REPL` call per script plus a host-only row pair
+/// for every call that script made. Both surfaces write the pair, under ids
+/// with their own prefix, and a successful pair keeps its output outside the
+/// tool_result body - so each one must still come back with a result, and the
+/// session must restore with the note naming the mode it is pinned to.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_mode_capture_keeps_script_calls_their_results_and_the_mode_pin() -> anyhow::Result<()>
+{
+    let temp = TempDir::new()?;
+    let store = Store::open_local(temp.path()).await?;
+    let adapter = ClaudeCodeAdapter::new(CODE_MODE_FIXTURES);
+    let summary = ingest_adapter(&store, &adapter, &pond::adapter::NoopOracle, |_| {}).await?;
+    assert_eq!(summary.dropped_events, 0);
+    assert_eq!(summary.dropped_sessions, 0);
+    assert_eq!(summary.skipped_files, 0);
+
+    for (id, prefix, script_calls) in [
+        (CODE_MODE_INTERACTIVE_SESSION, "repl_", 7),
+        (CODE_MODE_HEADLESS_SESSION, "toolu_cc_", 7),
+    ] {
+        let session = store.get_session(id).await?.expect("ingested");
+        let parts = || session.messages.iter().flat_map(|stored| &stored.parts);
+        let scripts = parts()
+            .filter(|part| {
+                matches!(&part.kind, PartKind::ToolCall { name: Some(name), .. } if name.as_str() == "REPL")
+            })
+            .count();
+        assert_eq!(scripts, 2, "{id}: one REPL call per script");
+
+        let mut results = 0;
+        for part in parts() {
+            let PartKind::ToolResult {
+                call_id: Some(call_id),
+                name,
+                is_failure,
+                result,
+            } = &part.kind
+            else {
+                continue;
+            };
+            if !call_id.as_str().starts_with(prefix) {
+                continue;
+            }
+            results += 1;
+            assert!(
+                name.is_some(),
+                "{id}: {} lost the tool name its call row carries",
+                call_id.as_str(),
+            );
+            assert!(
+                *is_failure || result != &serde_json::json!(""),
+                "{id}: successful script call {} stored an empty result",
+                call_id.as_str(),
+            );
+        }
+        assert_eq!(results, script_calls, "{id}: one result per script call");
+
+        let files = ClaudeCodeFactory.serialize(&session, RestoreFidelity::Native)?;
+        let note = files[0].note.as_deref().expect("a Code Mode note");
+        assert!(note.contains(&format!("claude --resume {id}")), "{note}");
+    }
+
+    // A subagent file carries no `repl-mode` record: the pin is the parent's.
+    let child = store
+        .get_session(&format!(
+            "{CODE_MODE_INTERACTIVE_SESSION}/{CODE_MODE_CHILD_SUFFIX}"
+        ))
+        .await?
+        .expect("subagent ingested");
+    let child_files = ClaudeCodeFactory.serialize(&child, RestoreFidelity::Native)?;
+    assert!(child_files.iter().all(|file| file.note.is_none()));
+    Ok(())
 }
 
 /// Real native-Windows capture; see the fixture-gate test below.

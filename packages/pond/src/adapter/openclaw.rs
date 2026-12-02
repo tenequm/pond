@@ -139,7 +139,8 @@ use crate::{
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYield, AdapterYieldStream, DiscoverFuture, Env,
-    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_id, expand_home,
+    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_source_order,
+    expand_home,
     extract::{Extracted, extract_compact_repr, extract_raw_record, extract_str, json_or_string},
     extracted_text,
     jsonl::{parse_bounded, peek_first_line, peek_last_mapped},
@@ -3672,7 +3673,7 @@ fn serialize_session(
     messages.sort_by(|a, b| {
         source_seq(a.message.options())
             .cmp(&source_seq(b.message.options()))
-            .then_with(|| by_timestamp_then_id(a, b))
+            .then_with(|| by_timestamp_then_source_order(a, b))
     });
 
     for message in messages {

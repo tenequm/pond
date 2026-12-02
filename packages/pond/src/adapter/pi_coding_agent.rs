@@ -69,7 +69,7 @@ use crate::{
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYield, AdapterYieldStream, DiscoverFuture, Env,
     RestoreFidelity, RestoredFile, SkipOracle, SkipReason, SourceWatermark, SyncPlan,
-    by_timestamp_then_id, compact_json, empty_options, expand_home,
+    by_timestamp_then_source_order, compact_json, empty_options, expand_home,
     extract::{Extracted, extract_compact_repr, extract_raw_record, extract_str},
     extracted_text, is_session_fresh,
     jsonl::{
@@ -153,7 +153,7 @@ fn replay_source_rows(session: &crate::sessions::SessionWithMessages) -> Option<
     messages.sort_by(|left, right| {
         source_line(left.message.options())
             .cmp(&source_line(right.message.options()))
-            .then_with(|| by_timestamp_then_id(left, right))
+            .then_with(|| by_timestamp_then_source_order(left, right))
     });
     for message in messages {
         records.push(raw_record(message.message.options())?);
@@ -194,7 +194,7 @@ fn serialize_session(
 
     let mut records = vec![pi_session_record(session)];
     let mut messages: Vec<&crate::sessions::MessageWithParts> = session.messages.iter().collect();
-    messages.sort_by(|left, right| by_timestamp_then_id(left, right));
+    messages.sort_by(|left, right| by_timestamp_then_source_order(left, right));
     for message in messages {
         // A System carrier (a model/compaction record, or any harness-v2
         // orchestration mutation) has no idiomatic home in a v3 transcript -

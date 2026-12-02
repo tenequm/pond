@@ -49,8 +49,8 @@ use crate::{
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYield, AdapterYieldStream, DiscoverFuture, Env,
-    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_id, compact_json,
-    config_path, empty_options,
+    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_source_order,
+    compact_json, config_path, empty_options,
     extract::{
         Extracted, Source, bound_value, extract_compact_repr, extract_self_str, extract_str,
     },
@@ -1005,10 +1005,10 @@ fn serialize_session(
         messages.sort_by(|left, right| {
             source_line(left.message.options())
                 .cmp(&source_line(right.message.options()))
-                .then_with(|| by_timestamp_then_id(left, right))
+                .then_with(|| by_timestamp_then_source_order(left, right))
         });
     } else {
-        messages.sort_by(by_timestamp_then_id);
+        messages.sort_by(by_timestamp_then_source_order);
     }
 
     let mut records = Vec::with_capacity(messages.len());

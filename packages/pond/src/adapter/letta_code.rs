@@ -32,8 +32,8 @@ use serde_json::{Value, json};
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYieldStream, DiscoverFuture, Env, PlanFuture,
-    RestoreFidelity, RestoredFile, SkipOracle, SourceWatermark, by_timestamp_then_id, compact_json,
-    config_path, empty_options,
+    RestoreFidelity, RestoredFile, SkipOracle, SourceWatermark, by_timestamp_then_source_order,
+    compact_json, config_path, empty_options,
     extract::{Extracted, extract_bool, extract_self_str, extract_str, json_or_string},
     extracted_text,
     jsonl::{
@@ -423,7 +423,7 @@ fn serialize_session(
     messages.sort_by(|left, right| {
         source_line(left.message.options())
             .cmp(&source_line(right.message.options()))
-            .then_with(|| by_timestamp_then_id(left, right))
+            .then_with(|| by_timestamp_then_source_order(left, right))
     });
     let source = session.session.options.get("source");
     let dirs = source.and_then(|source| {

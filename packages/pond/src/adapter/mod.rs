@@ -130,6 +130,10 @@ pub struct RestoredFile {
     /// native may be impossible on older logs; the signal lets the CLI warn
     /// rather than silently degrade.
     pub actual_fidelity: RestoreFidelity,
+    /// What the target client needs before it will open this file, when that
+    /// is more than opening it. The text lives with the adapter that owns it so
+    /// the CLI carries no per-adapter advice.
+    pub note: Option<String>,
 }
 
 impl RestoredFile {
@@ -142,6 +146,7 @@ impl RestoredFile {
             relative_path: relative_path.into(),
             bytes,
             actual_fidelity,
+            note: None,
         }
     }
 }
@@ -889,15 +894,20 @@ pub(crate) fn extracted_text(value: &Option<Extracted<String>>) -> &str {
     value.as_deref().map(String::as_str).unwrap_or("")
 }
 
-/// Deterministic message ordering for restore: timestamp, then id as a
-/// tiebreaker so equal-timestamp messages always serialize in a stable order.
-pub(crate) fn by_timestamp_then_id(
+/// Deterministic message ordering for restore: timestamp, then the row
+/// position the source preserved, then id. A source that stamps a tool call
+/// and its result with one instant would otherwise order the pair by id.
+pub(crate) fn by_timestamp_then_source_order(
     left: &MessageWithParts,
     right: &MessageWithParts,
 ) -> std::cmp::Ordering {
     left.message
         .timestamp()
         .cmp(&right.message.timestamp())
+        .then_with(|| {
+            jsonl::source_line(left.message.options())
+                .cmp(&jsonl::source_line(right.message.options()))
+        })
         .then_with(|| left.message.id().cmp(right.message.id()))
 }
 
@@ -914,7 +924,58 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{RestoreFidelity, RestoredFile, validate_path_id, write_restored_files};
+    use super::{
+        RestoreFidelity, RestoredFile, by_timestamp_then_source_order, validate_path_id,
+        write_restored_files,
+    };
+    use crate::{
+        sessions::MessageWithParts,
+        wire::{Message, ProviderOptions},
+    };
+
+    /// Rows a source wrote in one instant keep the order it wrote them in: a
+    /// tool result must not sort ahead of its call because its id is smaller.
+    /// With no preserved position the id still decides, so the order is total.
+    #[test]
+    fn equal_timestamps_restore_in_source_order_before_id_order() {
+        let instant = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .expect("valid timestamp")
+            .to_utc();
+        let message = |id: &str, line: Option<u64>| {
+            let mut options = ProviderOptions::new();
+            if let Some(line) = line {
+                options.insert("source".to_owned(), serde_json::json!({ "line": line }));
+            }
+            MessageWithParts {
+                message: Message::Tool {
+                    id: id.to_owned(),
+                    session_id: "s".to_owned(),
+                    timestamp: instant,
+                    options,
+                },
+                parts: Vec::new(),
+            }
+        };
+        let ids = |mut messages: Vec<MessageWithParts>| {
+            messages.sort_by(by_timestamp_then_source_order);
+            messages
+                .iter()
+                .map(|stored| stored.message.id().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            ids(vec![
+                message("a-result", Some(2)),
+                message("z-call", Some(1))
+            ]),
+            ["z-call", "a-result"],
+        );
+        assert_eq!(
+            ids(vec![message("z", None), message("a", None)]),
+            ["a", "z"],
+        );
+    }
 
     #[test]
     fn validate_path_id_refuses_windows_hostile_segments() {

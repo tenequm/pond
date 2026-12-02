@@ -33,3 +33,10 @@ regexTarget = "line"
 regexes = [
   '''"fileToken":\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"''',
 ]
+
+[[allowlists]]
+description = "`betas` in Claude Code request-journal fixture rows lists the public Anthropic API beta-flag names the client sent; the rule reads the flag after `oauth-<date>` as a key."
+regexTarget = "match"
+regexes = [
+  '''^oauth-\d{4}-\d{2}-\d{2}","interleaved-thinking-\d{4}-\d{2}-\d{2}"$''',
+]

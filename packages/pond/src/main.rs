@@ -2338,6 +2338,15 @@ async fn run_resume(
             )
         })
         .collect();
+    let mut notes: Vec<Vec<String>> = planned
+        .iter_mut()
+        .map(|(_, files)| {
+            files
+                .iter_mut()
+                .filter_map(|file| file.note.take())
+                .collect()
+        })
+        .collect();
     // The files are MOVED into the writer, never cloned: they carry every
     // restored session's whole bytes, and the report below needs only the ids
     // borrowed from `sessions` plus the counts and fidelities already taken.
@@ -2382,8 +2391,13 @@ async fn run_resume(
     // the next `counts[i]` paths.
     let mut report = Vec::with_capacity(restored_sessions.len());
     let mut paths = written.iter();
-    for ((session, count), fidelity) in restored_sessions.iter().zip(counts).zip(fidelities) {
-        report.push(serde_json::json!({
+    for (((session, count), fidelity), notes) in restored_sessions
+        .iter()
+        .zip(counts)
+        .zip(fidelities)
+        .zip(notes.drain(..))
+    {
+        let mut entry = serde_json::json!({
             "session_id": session.session.id,
             "source_agent": session.session.source_agent,
             "actual_fidelity": fidelity,
@@ -2392,7 +2406,11 @@ async fn run_resume(
                 .take(count)
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>(),
-        }));
+        });
+        if !notes.is_empty() {
+            entry["notes"] = serde_json::json!(notes);
+        }
+        report.push(entry);
     }
 
     if json {
@@ -2413,6 +2431,9 @@ async fn run_resume(
         ))?;
         for file in entry["files"].as_array().into_iter().flatten() {
             output(&format!("  {}", file.as_str().unwrap_or_default()))?;
+        }
+        for note in entry["notes"].as_array().into_iter().flatten() {
+            output(&format!("  note: {}", note.as_str().unwrap_or_default()))?;
         }
     }
     Ok(())

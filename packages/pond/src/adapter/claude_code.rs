@@ -23,8 +23,8 @@ use crate::{
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYieldStream, DiscoverFuture, Env,
-    RestoreFidelity, RestoredFile, SkipOracle, by_timestamp_then_id, compact_json, config_path,
-    empty_options,
+    RestoreFidelity, RestoredFile, SkipOracle, by_timestamp_then_source_order, compact_json,
+    config_path, empty_options,
     extract::{
         Extracted, Source, extract_compact_repr, extract_raw_record, extract_self_str, extract_str,
     },
@@ -99,7 +99,39 @@ fn serialize_session(
     session: &crate::sessions::SessionWithMessages,
     fidelity: RestoreFidelity,
 ) -> Result<Vec<RestoredFile>, AdapterError> {
-    claude_serialize(NAME, session, fidelity, claude_relative_path(session))
+    let mut files = claude_serialize(NAME, session, fidelity, claude_relative_path(session))?;
+    // Only a native replay writes the `repl-mode` record back, so only it is
+    // bound to the mode; a reconstruction is an ordinary session.
+    if let Some(transcript) = files.first_mut()
+        && transcript.actual_fidelity == RestoreFidelity::Native
+        && started_in_code_mode(session)
+    {
+        transcript.note = Some(format!(
+            "started in Code Mode, which Claude Code must have on to open it: \
+             CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude --resume {}",
+            session.session.id,
+        ));
+    }
+    Ok(files)
+}
+
+/// Claude Code pins a session to the mode it started in and refuses to resume
+/// a Code Mode one with the mode off; the `repl-mode` record is that pin.
+fn started_in_code_mode(session: &crate::sessions::SessionWithMessages) -> bool {
+    session.messages.iter().any(|message| {
+        message
+            .message
+            .options()
+            .get("source")
+            .is_some_and(|source| {
+                source.get("raw_type").and_then(Value::as_str) == Some("repl-mode")
+                    && source
+                        .get("raw_record")
+                        .and_then(|record| record.get("replMode"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            })
+    })
 }
 
 /// Shared claude-JSONL restore: build the transcript records (native replays
@@ -119,10 +151,10 @@ pub(crate) fn claude_serialize(
         messages.sort_by(|left, right| {
             source_line(left.message.options())
                 .cmp(&source_line(right.message.options()))
-                .then_with(|| by_timestamp_then_id(left, right))
+                .then_with(|| by_timestamp_then_source_order(left, right))
         });
     } else {
-        messages.sort_by(by_timestamp_then_id);
+        messages.sort_by(by_timestamp_then_source_order);
     }
     // Native replays the verbatim `options.source.raw_record`; `claude_record`
     // below is foreign-only. Replay echoes a frozen snapshot - safe only while
@@ -927,6 +959,7 @@ fn message_events(
         }
         ("user", Value::Array(items)) if items.iter().all(is_tool_result) => {
             let source_tool_result = row.get("toolUseResult").cloned();
+            let host_only = row.get("isVirtual").and_then(Value::as_bool) == Some(true);
             parts.extend(items.iter().enumerate().map(|(ordinal, item)| {
                 tool_result_part(
                     session_id,
@@ -934,6 +967,7 @@ fn message_events(
                     ordinal,
                     item,
                     source_tool_result.as_ref(),
+                    host_only,
                     state,
                 )
             }));
@@ -1046,7 +1080,7 @@ fn user_part(
             file_part(session_id, message_id, ordinal, value, provenance)
         }
         Some("tool_result") => {
-            tool_result_part(session_id, message_id, ordinal, value, None, state)
+            tool_result_part(session_id, message_id, ordinal, value, None, false, state)
         }
         // Unknown user part shapes: preserve the raw JSON in the Text slot
         // rather than dropping. This is not a synthesized value - it's a
@@ -1146,6 +1180,7 @@ fn tool_result_part(
     ordinal: usize,
     value: &Value,
     source_tool_result: Option<&Value>,
+    host_only: bool,
     state: &FileState,
 ) -> Part {
     let call_id = extract_str(value, "tool_use_id");
@@ -1158,11 +1193,16 @@ fn tool_result_part(
         .str_field("tool_use_id")
         .and_then(|id| state.tool_call_names.get(id))
         .cloned();
-    let result = value
-        .get("content")
-        .cloned()
-        .or_else(|| source_tool_result.cloned())
-        .unwrap_or(Value::Null);
+    let content = value.get("content");
+    let host_result = source_tool_result.filter(|result| !result.is_null());
+    // A Code Mode script's own call is a host-only (`isVirtual`) row: the model
+    // never read its result, so a successful one has an empty `content` and the
+    // output exists only in `toolUseResult`.
+    let result = match (content, host_result) {
+        (Some(Value::String(text)), Some(host)) if host_only && text.is_empty() => host.clone(),
+        (Some(content), _) => content.clone(),
+        (None, host) => host.cloned().unwrap_or(Value::Null),
+    };
     Part {
         session_id: session_id.to_owned(),
         id: part_id(message_id, ordinal),
@@ -2482,6 +2522,159 @@ mod tests {
             }
         }
         assert!(saw_call && saw_result, "both parts must be present");
+        Ok(())
+    }
+
+    fn write_session(corpus: &Path, session_uuid: &str, rows: &[Value]) -> anyhow::Result<()> {
+        let project_dir = corpus.join("-tmp-pond-test");
+        std::fs::create_dir_all(&project_dir)?;
+        let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(project_dir.join(format!("{session_uuid}.jsonl")), body)?;
+        Ok(())
+    }
+
+    /// A Code Mode script's own calls are host-only rows: a successful one has
+    /// an empty `content` and its output only in `toolUseResult`, so that is
+    /// what the canonical result has to carry. A failed one keeps its text, and
+    /// an ordinary row's empty `content` is left alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_mode_script_call_result_comes_from_the_host_record() -> anyhow::Result<()> {
+        let corpus = TempDir::new()?;
+        let session_uuid = "55555555-5555-5555-5555-555555555555";
+        let result_row = |uuid: &str, call_id: &str, content: &str, extra: Value| {
+            let mut row = serde_json::json!({
+                "type": "user",
+                "uuid": uuid,
+                "sessionId": session_uuid,
+                "cwd": "/tmp/pond-test",
+                "timestamp": "2026-12-01T00:00:01.000Z",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": call_id, "content": content}],
+                },
+            });
+            row.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            row
+        };
+        let host_output = serde_json::json!({"stdout": "two", "stderr": "", "interrupted": false});
+        write_session(
+            corpus.path(),
+            session_uuid,
+            &[
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": "u-prompt",
+                    "sessionId": session_uuid,
+                    "cwd": "/tmp/pond-test",
+                    "timestamp": "2026-12-01T00:00:00.000Z",
+                    "message": {"role": "user", "content": "run it"},
+                }),
+                result_row(
+                    "u-ok",
+                    "repl_ok",
+                    "",
+                    serde_json::json!({"isVirtual": true, "toolUseResult": host_output}),
+                ),
+                result_row(
+                    "u-failed",
+                    "repl_failed",
+                    "Exit code 1",
+                    serde_json::json!({"isVirtual": true}),
+                ),
+                result_row(
+                    "u-ordinary",
+                    "toolu_ordinary",
+                    "",
+                    serde_json::json!({"toolUseResult": host_output}),
+                ),
+            ],
+        )?;
+
+        let store_dir = TempDir::new()?;
+        let store = Store::open_local(store_dir.path()).await?;
+        let adapter = ClaudeCodeAdapter::new(corpus.path());
+        ingest_adapter(&store, &adapter, &crate::adapter::NoopOracle, |_| {}).await?;
+        let session = store
+            .get_session(session_uuid)
+            .await?
+            .expect("session ingests");
+
+        let results: HashMap<String, Value> = session
+            .messages
+            .iter()
+            .flat_map(|stored| &stored.parts)
+            .filter_map(|part| match &part.kind {
+                PartKind::ToolResult {
+                    call_id: Some(call_id),
+                    result,
+                    ..
+                } => Some((call_id.as_str().to_owned(), result.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results["repl_ok"], host_output);
+        assert_eq!(results["repl_failed"], serde_json::json!("Exit code 1"));
+        assert_eq!(results["toolu_ordinary"], serde_json::json!(""));
+        Ok(())
+    }
+
+    /// Claude Code refuses to resume a Code Mode session with the mode off, so
+    /// a native restore - the only one that writes the `repl-mode` pin back -
+    /// has to say so. A reconstruction and an ordinary session carry no note.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_restore_of_a_code_mode_session_names_the_mode_it_needs() -> anyhow::Result<()> {
+        let corpus = TempDir::new()?;
+        let code_mode = "66666666-6666-6666-6666-666666666666";
+        let ordinary = "77777777-7777-7777-7777-777777777777";
+        let prompt = |session_uuid: &str| {
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-prompt",
+                "sessionId": session_uuid,
+                "cwd": "/tmp/pond-test",
+                "timestamp": "2026-12-01T00:00:00.000Z",
+                "message": {"role": "user", "content": "hi"},
+            })
+        };
+        write_session(
+            corpus.path(),
+            code_mode,
+            &[
+                serde_json::json!({"type": "repl-mode", "replMode": true, "sessionId": code_mode}),
+                prompt(code_mode),
+            ],
+        )?;
+        write_session(
+            corpus.path(),
+            ordinary,
+            &[
+                serde_json::json!({"type": "repl-mode", "replMode": false, "sessionId": ordinary}),
+                prompt(ordinary),
+            ],
+        )?;
+
+        let store_dir = TempDir::new()?;
+        let store = Store::open_local(store_dir.path()).await?;
+        let adapter = ClaudeCodeAdapter::new(corpus.path());
+        ingest_adapter(&store, &adapter, &crate::adapter::NoopOracle, |_| {}).await?;
+
+        let pinned = store.get_session(code_mode).await?.expect("ingested");
+        let native = serialize_session(&pinned, RestoreFidelity::Native)?;
+        let note = native[0].note.as_deref().expect("a Code Mode note");
+        assert!(
+            note.contains(&format!(
+                "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude --resume {code_mode}"
+            )),
+            "the note must be the command that opens the session, got {note:?}",
+        );
+        let foreign = serialize_session(&pinned, RestoreFidelity::Foreign)?;
+        assert_eq!(foreign[0].note, None, "a reconstruction is not pinned");
+
+        let plain = store.get_session(ordinary).await?.expect("ingested");
+        let files = serialize_session(&plain, RestoreFidelity::Native)?;
+        assert_eq!(files[0].note, None);
         Ok(())
     }
 
