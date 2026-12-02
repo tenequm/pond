@@ -399,7 +399,7 @@ fn claude_part(part: &Part) -> Value {
             "type": "tool_result",
             "tool_use_id": extracted_text(call_id),
             "is_error": is_failure,
-            "content": super::foreign_tool_result(result),
+            "content": tool_result_content(result),
         }),
         PartKind::File {
             media_type,
@@ -1103,8 +1103,25 @@ fn user_part(
     }
 }
 
-/// A row Claude Code wrote to show what a Code Mode script did: the model
-/// emitted the script, the harness (`madeBy: other`) emitted this row.
+/// A tool result in a Claude `tool_result.content` slot, which takes a string
+/// or Claude's own blocks: such an array is kept, anything else arrives as text.
+pub(super) fn tool_result_content(result: &Value) -> Value {
+    let is_claude_block = |item: &Value| match item.get("type").and_then(Value::as_str) {
+        Some("text") => item.get("text").is_some_and(Value::is_string),
+        Some("image" | "document") => item.get("source").is_some_and(Value::is_object),
+        Some("search_result" | "tool_reference") => true,
+        _ => false,
+    };
+    match result {
+        Value::Array(items) if !items.is_empty() && items.iter().all(is_claude_block) => {
+            result.clone()
+        }
+        other => super::foreign_tool_result_text_or_blocks(other, "text"),
+    }
+}
+
+/// A row flagged `isVirtual`: Claude Code wrote it to show what a Code Mode
+/// script did, so neither half of the pair came from the model.
 fn is_host_only_row(row: &Value) -> bool {
     row.get("isVirtual").and_then(Value::as_bool) == Some(true)
 }
@@ -1117,8 +1134,9 @@ fn assistant_part(
     host_only: bool,
 ) -> Part {
     // spec.md#model-part-provenance: assistant content - text, reasoning, tool calls -
-    // is model-authored, hence conversational. `tool_result` parts never appear
-    // on an assistant message.
+    // is model-authored, hence conversational, except a tool call on a host-only
+    // row, which the harness wrote. `tool_result` parts never appear on an
+    // assistant message.
     match value.get("type").and_then(Value::as_str) {
         Some("text") => text_part(
             session_id,
@@ -1219,7 +1237,7 @@ fn tool_result_part(
         .cloned();
     let content = value.get("content");
     let host_result = source_tool_result.filter(|result| !result.is_null());
-    // A Code Mode script's own call is a host-only (`isVirtual`) row: the model
+    // A call a Code Mode script made is a host-only (`isVirtual`) row: the model
     // never read its result, so a successful one has an empty `content` and the
     // output exists only in `toolUseResult`.
     let result = match (content, host_result) {
@@ -2813,6 +2831,31 @@ mod tests {
         // Two scripts per parent session, one in the subagent.
         assert_eq!(scripts, 5);
         Ok(())
+    }
+
+    /// Claude's own blocks pass through; another client's text blocks and a
+    /// host object arrive as text, since the slot takes nothing else.
+    #[test]
+    fn tool_result_content_keeps_claude_blocks_and_turns_the_rest_into_text() {
+        let own = json!([
+            {"type": "text", "text": "one"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+        ]);
+        assert_eq!(tool_result_content(&own), own);
+        assert_eq!(
+            tool_result_content(&json!([{"type": "input_text", "text": "from codex"}])),
+            json!("from codex"),
+        );
+        assert_eq!(
+            tool_result_content(
+                &json!([{"type": "image", "data": "aGk=", "mimeType": "image/png"}])
+            ),
+            json!(r#"[{"data":"aGk=","mimeType":"image/png","type":"image"}]"#),
+        );
+        assert_eq!(
+            tool_result_content(&json!({"stdout": "x"})),
+            json!(r#"{"stdout":"x"}"#)
+        );
     }
 
     /// An empty content array is a harness wake and stays a carrier: as a tool

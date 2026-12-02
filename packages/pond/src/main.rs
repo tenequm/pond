@@ -2286,13 +2286,8 @@ async fn run_resume(
     }
 
     let notes: Vec<Vec<String>> = planned
-        .iter_mut()
-        .map(|(_, files)| {
-            files
-                .iter_mut()
-                .filter_map(|file| file.note.take())
-                .collect()
-        })
+        .iter()
+        .map(|(_, files)| files.iter().filter_map(|file| file.note.clone()).collect())
         .collect();
 
     // Refuse across the WHOLE lineage before writing any of it, so a collision

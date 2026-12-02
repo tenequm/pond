@@ -348,7 +348,7 @@ fn pi_inner_message(message: &crate::sessions::MessageWithParts) -> Value {
                     extracted_text(call_id).to_owned(),
                     extracted_text(name).to_owned(),
                     *is_failure,
-                    super::foreign_tool_result(result),
+                    tool_result_content(result),
                 ),
                 _ => (String::new(), String::new(), false, Value::Null),
             };
@@ -1049,6 +1049,26 @@ fn assistant_part(session_id: &str, message_id: &str, ordinal: usize, item: &Val
         provenance: Provenance::Conversational,
         options,
         kind,
+    }
+}
+
+/// A tool result in a pi `toolResult.content` slot, which takes only pi's text
+/// and image blocks: such an array is kept, anything else arrives as text blocks.
+pub(super) fn tool_result_content(result: &Value) -> Value {
+    let is_pi_block = |item: &Value| {
+        let has = |field: &str| item.get(field).is_some_and(Value::is_string);
+        match item.get("type").and_then(Value::as_str) {
+            Some("text") => has("text"),
+            Some("image") => has("data") && has("mimeType"),
+            _ => false,
+        }
+    };
+    match result {
+        Value::Array(items) if items.iter().all(is_pi_block) => result.clone(),
+        other => super::foreign_tool_result_texts(other)
+            .into_iter()
+            .map(|text| json!({"type": "text", "text": text}))
+            .collect(),
     }
 }
 
@@ -2069,6 +2089,29 @@ mod tests {
         assert!(summary.accepted() > 0);
         assert_eq!(summary.dropped_events, 0);
         Ok(())
+    }
+
+    /// pi iterates `toolResult.content` block by block, so text and a host
+    /// object both have to arrive as text blocks; pi's own blocks pass through.
+    #[test]
+    fn tool_result_content_is_always_an_array_of_pi_blocks() {
+        let text = |text: &str| json!([{"type": "text", "text": text}]);
+        assert_eq!(tool_result_content(&json!("done")), text("done"));
+        assert_eq!(
+            tool_result_content(&json!({"stdout": "x"})),
+            text(r#"{"stdout":"x"}"#)
+        );
+        assert_eq!(tool_result_content(&json!(null)), json!([]));
+        let own = json!([
+            {"type": "text", "text": "one"},
+            {"type": "image", "data": "aGk=", "mimeType": "image/png"},
+        ]);
+        assert_eq!(tool_result_content(&own), own);
+        let claude_image = json!([{"type": "image", "source": {"type": "base64", "data": "aGk="}}]);
+        assert_eq!(
+            tool_result_content(&claude_image),
+            text(&claude_image.to_string())
+        );
     }
 
     /// spec.md#model-part-provenance: a tool result is harness-injected; an

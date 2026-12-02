@@ -197,13 +197,17 @@ fn refusal_paths(doc: &Value) -> Vec<String> {
         .collect()
 }
 
-fn files_of(doc: &Value, session_id: &str) -> Vec<String> {
+fn entry_of<'a>(doc: &'a Value, session_id: &str) -> &'a Value {
     doc["sessions"]
         .as_array()
         .expect("sessions array")
         .iter()
         .find(|entry| entry["session_id"] == session_id)
-        .unwrap_or_else(|| panic!("no entry for {session_id} in {doc}"))["files"]
+        .unwrap_or_else(|| panic!("no entry for {session_id} in {doc}"))
+}
+
+fn files_of(doc: &Value, session_id: &str) -> Vec<String> {
+    entry_of(doc, session_id)["files"]
         .as_array()
         .expect("files array")
         .iter()
@@ -436,9 +440,6 @@ async fn an_ingest_only_client_refuses_with_the_alternative() {
     assert!(!out_dir.exists(), "a refused resume writes nothing");
 }
 
-/// The relative layout `--out-dir` gets filled with, learned by restoring once
-/// into a throwaway root - the adapter owns that layout, so a test must not
-/// hard-code it to seed a destination.
 /// Claude Code refuses to resume a Code Mode session with the mode off, so a
 /// native restore that says nothing hands the caller a file it cannot open. The
 /// adapter's note has to survive the CLI in both output forms, on the session
@@ -447,13 +448,7 @@ async fn an_ingest_only_client_refuses_with_the_alternative() {
 async fn resuming_a_code_mode_session_reports_the_mode_it_needs() {
     let sandbox = Sandbox::with(&pond::adapter::ClaudeCodeAdapter::new(CODE_MODE_FIXTURES)).await;
     let notes_of = |doc: &Value, session_id: &str| -> Vec<String> {
-        let entry = doc["sessions"]
-            .as_array()
-            .expect("sessions array")
-            .iter()
-            .find(|entry| entry["session_id"] == session_id)
-            .unwrap_or_else(|| panic!("{session_id} missing from {doc}"));
-        entry["notes"]
+        entry_of(doc, session_id)["notes"]
             .as_array()
             .into_iter()
             .flatten()
@@ -526,6 +521,104 @@ async fn resuming_a_code_mode_session_reports_the_mode_it_needs() {
     assert!(notes_of(&doc, CODE_MODE_SESSION).is_empty(), "{doc}");
 }
 
+/// A Code Mode script call's result is a host object in the store. Each target
+/// has to get it in the shape its result slot takes, never as that object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_mode_session_restores_tool_results_in_each_targets_shape() {
+    let sandbox = Sandbox::with(&pond::adapter::ClaudeCodeAdapter::new(CODE_MODE_FIXTURES)).await;
+    let restored_rows = |to: &str| -> Vec<Value> {
+        let out_dir = sandbox.out_dir_at(to);
+        let (code, doc) = sandbox.resume_json(&[
+            CODE_MODE_SESSION,
+            "--to",
+            to,
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--format",
+            "json",
+        ]);
+        assert_eq!(code, 0, "{doc}");
+        files_of(&doc, CODE_MODE_SESSION)
+            .iter()
+            .filter(|file| file.ends_with(".jsonl"))
+            .flat_map(|file| {
+                std::fs::read_to_string(file)
+                    .expect("restored file")
+                    .lines()
+                    .map(|line| serde_json::from_str(line).expect("a JSON row"))
+                    .collect::<Vec<Value>>()
+            })
+            .collect()
+    };
+    let all_typed = |value: &Value, allowed: &[&str]| {
+        value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item["type"]
+                    .as_str()
+                    .is_some_and(|kind| allowed.contains(&kind))
+            })
+        })
+    };
+
+    let outputs: Vec<Value> = restored_rows("codex-cli")
+        .into_iter()
+        .filter(|row| row["payload"]["type"] == "function_call_output")
+        .map(|row| row["payload"]["output"].clone())
+        .collect();
+    assert!(
+        outputs
+            .iter()
+            .any(|output| output.as_str().is_some_and(|text| text.starts_with('{'))),
+        "a host record arrives as JSON text: {outputs:?}",
+    );
+    for output in &outputs {
+        assert!(
+            output.is_string() || all_typed(output, &["input_text"]),
+            "codex reads a string or input_text items, got {output}",
+        );
+    }
+
+    for to in ["pi-coding-agent", "openclaw"] {
+        let contents: Vec<Value> = restored_rows(to)
+            .into_iter()
+            .filter(|row| row["message"]["role"] == "toolResult")
+            .map(|row| row["message"]["content"].clone())
+            .collect();
+        assert!(!contents.is_empty(), "{to} restored no tool results");
+        for content in &contents {
+            assert!(
+                all_typed(content, &["text", "image"]),
+                "{to} reads an array of text and image blocks, got {content}",
+            );
+        }
+    }
+
+    let contents: Vec<Value> = restored_rows("claude-desktop-app")
+        .into_iter()
+        .flat_map(|row| {
+            row["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| block["content"].clone())
+        .collect();
+    assert!(
+        !contents.is_empty(),
+        "claude-desktop-app restored no tool results"
+    );
+    for content in &contents {
+        assert!(
+            content.is_string() || all_typed(content, &["text", "image", "tool_reference"]),
+            "Claude reads a string or its own blocks, got {content}",
+        );
+    }
+}
+
+/// The relative layout `--out-dir` gets filled with, learned by restoring once
+/// into a throwaway root - the adapter owns that layout, so a test must not
+/// hard-code it to seed a destination.
 fn probe_relative_destination(sandbox: &Sandbox) -> std::path::PathBuf {
     let probe = sandbox.out_dir_at("probe");
     let (code, doc) = sandbox.resume_json(&[

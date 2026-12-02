@@ -3769,7 +3769,7 @@ fn reconstruct_message(message: &crate::sessions::MessageWithParts) -> Value {
                     extracted_text(call_id).to_owned(),
                     extracted_text(name).to_owned(),
                     *is_failure,
-                    super::foreign_tool_result(result),
+                    super::pi_coding_agent::tool_result_content(result),
                 ),
                 _ => (String::new(), String::new(), false, Value::Null),
             };

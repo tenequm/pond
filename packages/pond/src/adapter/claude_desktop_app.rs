@@ -1114,7 +1114,7 @@ fn audit_part(part: &Part) -> Value {
             "type": "tool_result",
             "tool_use_id": extracted_text(call_id),
             "is_error": is_failure,
-            "content": super::foreign_tool_result(result),
+            "content": super::claude_code::tool_result_content(result),
         }),
         other => json!({
             "type": "text",

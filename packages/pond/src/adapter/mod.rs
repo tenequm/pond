@@ -894,15 +894,41 @@ pub(crate) fn extracted_text(value: &Option<Extracted<String>>) -> &str {
     value.as_deref().map(String::as_str).unwrap_or("")
 }
 
-/// A tool result for a foreign target. Its result slot holds text or content
-/// blocks, so any other structured value travels as JSON text rather than as
-/// an object the target would misread or refuse.
-pub(crate) fn foreign_tool_result(result: &Value) -> Value {
-    let is_block = |item: &Value| item.get("type").is_some_and(Value::is_string);
+/// A tool result as the text a foreign target can hold: a string is one piece,
+/// an array of text blocks (whatever the source calls them) one per block, null
+/// none, and any other value its JSON.
+pub(crate) fn foreign_tool_result_texts(result: &Value) -> Vec<String> {
+    fn block_text(item: &Value) -> Option<&str> {
+        let kind = item.get("type").and_then(Value::as_str)?;
+        kind.ends_with("text")
+            .then(|| item.get("text").and_then(Value::as_str))
+            .flatten()
+    }
     match result {
-        Value::Object(_) => Value::String(compact_json(result)),
-        Value::Array(items) if !items.iter().all(is_block) => Value::String(compact_json(result)),
-        other => other.clone(),
+        Value::Null => Vec::new(),
+        Value::String(text) => vec![text.clone()],
+        Value::Array(items) => items
+            .iter()
+            .map(block_text)
+            .collect::<Option<Vec<_>>>()
+            .map(|texts| texts.into_iter().map(str::to_owned).collect())
+            .unwrap_or_else(|| vec![compact_json(result)]),
+        other => vec![compact_json(other)],
+    }
+}
+
+/// [`foreign_tool_result_texts`] for a target whose result slot takes a string
+/// or its own text blocks: one piece is the string, several keep their
+/// boundaries as blocks of the target's `block_type`.
+pub(crate) fn foreign_tool_result_text_or_blocks(result: &Value, block_type: &str) -> Value {
+    let mut texts = foreign_tool_result_texts(result);
+    match texts.len() {
+        0 => Value::String(String::new()),
+        1 => Value::String(texts.remove(0)),
+        _ => texts
+            .into_iter()
+            .map(|text| serde_json::json!({"type": block_type, "text": text}))
+            .collect(),
     }
 }
 
@@ -937,8 +963,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        RestoreFidelity, RestoredFile, by_timestamp_then_source_order, foreign_tool_result,
-        validate_path_id, write_restored_files,
+        RestoreFidelity, RestoredFile, by_timestamp_then_source_order,
+        foreign_tool_result_text_or_blocks, foreign_tool_result_texts, validate_path_id,
+        write_restored_files,
     };
     use crate::{
         sessions::MessageWithParts,
@@ -988,23 +1015,41 @@ mod tests {
         );
     }
 
-    /// Text and content-block arrays are what a foreign result slot holds; a
-    /// host object or a list of plain values has to arrive as JSON text.
+    /// Every source's text blocks read as text; a host object or a list that
+    /// is not all text blocks has to arrive as JSON text, never as a structure.
     #[test]
-    fn foreign_tool_result_keeps_text_and_blocks_and_encodes_the_rest() {
+    fn foreign_tool_result_texts_reads_text_blocks_and_encodes_the_rest() {
         use serde_json::json;
-        assert_eq!(foreign_tool_result(&json!("done")), json!("done"));
-        let blocks = json!([{"type": "text", "text": "done"}]);
-        assert_eq!(foreign_tool_result(&blocks), blocks);
+        assert_eq!(foreign_tool_result_texts(&json!("done")), ["done"]);
         assert_eq!(
-            foreign_tool_result(&json!({"stdout": "two", "stderr": ""})),
-            json!(r#"{"stderr":"","stdout":"two"}"#),
+            foreign_tool_result_texts(&json!([
+                {"type": "text", "text": "one"},
+                {"type": "input_text", "text": "two"},
+            ])),
+            ["one", "two"],
         );
         assert_eq!(
-            foreign_tool_result(&json!([{"name": "Read"}])),
-            json!(r#"[{"name":"Read"}]"#),
+            foreign_tool_result_texts(&json!({"stdout": "two", "stderr": ""})),
+            [r#"{"stderr":"","stdout":"two"}"#],
         );
-        assert_eq!(foreign_tool_result(&json!(null)), json!(null));
+        let mixed = json!([{"type": "text", "text": "one"}, {"type": "image", "data": "aGk="}]);
+        assert_eq!(foreign_tool_result_texts(&mixed), [mixed.to_string()]);
+        assert!(foreign_tool_result_texts(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn one_piece_is_a_string_and_several_are_the_targets_blocks() {
+        use serde_json::json;
+        let encode = |result| foreign_tool_result_text_or_blocks(&result, "input_text");
+        assert_eq!(encode(json!(null)), json!(""));
+        assert_eq!(
+            encode(json!([{"type": "text", "text": "one"}])),
+            json!("one")
+        );
+        assert_eq!(
+            encode(json!([{"type": "text", "text": "one"}, {"type": "text", "text": "two"}])),
+            json!([{"type": "input_text", "text": "one"}, {"type": "input_text", "text": "two"}]),
+        );
     }
 
     #[test]
