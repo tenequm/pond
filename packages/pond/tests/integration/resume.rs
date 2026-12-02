@@ -24,6 +24,11 @@ use walkdir::WalkDir;
 
 const PI_FIXTURES: &str = "tests/fixtures/adapter/pi-coding-agent/sessions";
 const CLAUDE_FIXTURES: &str = "tests/fixtures/adapter/claude_code/projects";
+const CODE_MODE_FIXTURES: &str = "tests/fixtures/adapter/claude_code/code-mode-projects";
+
+/// The interactive Code Mode capture and the subagent one of its scripts started.
+const CODE_MODE_SESSION: &str = "cd321749-1dca-4978-a9f5-7b109f79eac9";
+const CODE_MODE_CHILD: &str = "cd321749-1dca-4978-a9f5-7b109f79eac9/agent-ae1b7855e6d014ae1";
 
 /// A pi-origin v4 session that also has a child session in the same corpus, so
 /// one store covers native fidelity and lineage.
@@ -434,6 +439,93 @@ async fn an_ingest_only_client_refuses_with_the_alternative() {
 /// The relative layout `--out-dir` gets filled with, learned by restoring once
 /// into a throwaway root - the adapter owns that layout, so a test must not
 /// hard-code it to seed a destination.
+/// Claude Code refuses to resume a Code Mode session with the mode off, so a
+/// native restore that says nothing hands the caller a file it cannot open. The
+/// adapter's note has to survive the CLI in both output forms, on the session
+/// that carries the pin and nowhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_a_code_mode_session_reports_the_mode_it_needs() {
+    let sandbox = Sandbox::with(&pond::adapter::ClaudeCodeAdapter::new(CODE_MODE_FIXTURES)).await;
+    let notes_of = |doc: &Value, session_id: &str| -> Vec<String> {
+        let entry = doc["sessions"]
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .find(|entry| entry["session_id"] == session_id)
+            .unwrap_or_else(|| panic!("{session_id} missing from {doc}"));
+        entry["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|note| note.as_str().expect("note is text").to_owned())
+            .collect()
+    };
+
+    let out_dir = sandbox.out_dir_at("claude-json");
+    let (code, doc) = sandbox.resume_json(&[
+        CODE_MODE_SESSION,
+        "--to",
+        "claude-code",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    let notes = notes_of(&doc, CODE_MODE_SESSION);
+    assert_eq!(notes.len(), 1, "{doc}");
+    assert!(
+        notes[0].contains("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1"),
+        "{notes:?}",
+    );
+    assert!(
+        notes_of(&doc, CODE_MODE_CHILD).is_empty(),
+        "the subagent transcript carries no pin: {doc}",
+    );
+
+    // "Already resumed" hands back the same files, so it repeats the condition.
+    let (code, refusal) = sandbox.resume_json(&[
+        CODE_MODE_SESSION,
+        "--to",
+        "claude-code",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 3, "{refusal}");
+    assert_eq!(refusal["notes"], serde_json::json!(notes), "{refusal}");
+
+    let out_dir = sandbox.out_dir_at("claude-text");
+    let (code, stdout) = sandbox.resume(&[
+        CODE_MODE_SESSION,
+        "--to",
+        "claude-code",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(stdout.matches("  note: ").count(), 1, "{stdout}");
+    assert!(
+        stdout.contains("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1"),
+        "{stdout}"
+    );
+
+    // A reconstruction never writes the pin back, so it is an ordinary session.
+    let out_dir = sandbox.out_dir_at("codex");
+    let (code, doc) = sandbox.resume_json(&[
+        CODE_MODE_SESSION,
+        "--to",
+        "codex-cli",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    assert!(notes_of(&doc, CODE_MODE_SESSION).is_empty(), "{doc}");
+}
+
 fn probe_relative_destination(sandbox: &Sandbox) -> std::path::PathBuf {
     let probe = sandbox.out_dir_at("probe");
     let (code, doc) = sandbox.resume_json(&[

@@ -2285,6 +2285,16 @@ async fn run_resume(
         planned.push((session, files));
     }
 
+    let notes: Vec<Vec<String>> = planned
+        .iter_mut()
+        .map(|(_, files)| {
+            files
+                .iter_mut()
+                .filter_map(|file| file.note.take())
+                .collect()
+        })
+        .collect();
+
     // Refuse across the WHOLE lineage before writing any of it, so a collision
     // on a later session cannot leave an earlier one's files on disk. The named
     // paths are what an idempotent caller re-uses ("already resumed - open
@@ -2305,14 +2315,21 @@ async fn run_resume(
         if existing.is_empty() {
             return Ok(());
         }
-        fail(
-            3,
-            serde_json::json!({"error": "already_exists", "session_id": session_id, "existing": existing}),
-            format!(
-                "already resumed - refusing to overwrite:\n  {}",
-                existing.join("\n  "),
-            ),
-        )
+        // The files already there open under the same condition a fresh
+        // restore would have reported.
+        let mut document = serde_json::json!({"error": "already_exists", "session_id": session_id, "existing": existing});
+        let mut text = format!(
+            "already resumed - refusing to overwrite:\n  {}",
+            existing.join("\n  "),
+        );
+        let pending: Vec<&String> = notes.iter().flatten().collect();
+        if !pending.is_empty() {
+            document["notes"] = serde_json::json!(pending);
+            for note in pending {
+                text.push_str(&format!("\n  note: {note}"));
+            }
+        }
+        fail(3, document, text)
     };
     refuse_if_occupied(&destinations)?;
 
@@ -2338,18 +2355,9 @@ async fn run_resume(
             )
         })
         .collect();
-    let mut notes: Vec<Vec<String>> = planned
-        .iter_mut()
-        .map(|(_, files)| {
-            files
-                .iter_mut()
-                .filter_map(|file| file.note.take())
-                .collect()
-        })
-        .collect();
     // The files are MOVED into the writer, never cloned: they carry every
     // restored session's whole bytes, and the report below needs only the ids
-    // borrowed from `sessions` plus the counts and fidelities already taken.
+    // borrowed from `sessions` plus the counts, fidelities and notes already taken.
     let (restored_sessions, batches): (Vec<_>, Vec<Vec<adapter::RestoredFile>>) =
         planned.into_iter().unzip();
     let written = match adapter::write_restored_files(
@@ -2395,7 +2403,7 @@ async fn run_resume(
         .iter()
         .zip(counts)
         .zip(fidelities)
-        .zip(notes.drain(..))
+        .zip(notes)
     {
         let mut entry = serde_json::json!({
             "session_id": session.session.id,

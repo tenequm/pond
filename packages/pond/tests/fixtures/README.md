@@ -264,9 +264,13 @@ sample tree.
   - a `{"type":"repl-mode","replMode":true}` record pins the session to the
     mode - Claude Code refuses to resume it with the mode off. It has no `uuid`
     or `timestamp` and is re-appended with the other trailing metadata rows;
-  - each script is an ordinary `REPL` tool call (`input.code`), its result a
-    `<repl-output>` wrapper with `toolUseResult` `{code, result, stdout, stderr,
-    toolsUsed}`;
+  - each script is an ordinary `REPL` tool call (`input.code`). Run
+    synchronously (the headless capture) its result is a `<repl-output>` wrapper
+    with `toolUseResult` `{code, result, stdout, stderr, toolsUsed}`. Dispatched
+    in the background (the interactive capture, which ran in auto mode) its
+    result is `(dispatched #N)` with `asyncDispatched` / `evalId`, and the
+    outcome arrives later in an `attachment` row of type `poll_events` carrying
+    a `repl-eval` envelope;
   - every call a script makes is also written as its own assistant / user row
     pair under the usual tool name, flagged `isVirtual: true` with
     `message.model: "<synthetic>"`. A successful pair's `tool_result.content` is
@@ -298,13 +302,18 @@ sample tree.
   assistant 3, assistant (isVirtual) 2, attachment 13, data-flow-records 3,
   user 2, user (isVirtual) 2.
 
-  Born in a throwaway `HOME`, so the cwd and prompts are neutral. Two things the
-  subscription login put there were replaced: the account email
-  (`user@example.com`) and the `session-owner` account / organization UUIDs
-  (`00000000-0000-4000-8000-00000000000a` / `...0b`). Every string over 300
-  characters in an `attachment` or `api-request*` row (system prompt, tool
-  schemas, skill listings) is a `<redacted: N chars of ...>` marker. Consumers:
-  the `code_mode_capture_*` tests in `tests/integration/adapter/claude_code.rs`.
+  Born in a throwaway `HOME`, so the cwd and prompts are neutral. Every string
+  over 300 characters in an `attachment` or `api-request*` row (system prompt,
+  tool schemas, skill listings) is a `<redacted: N chars of ...>` marker. Two
+  things the subscription login put there are gone: the account email, which
+  only occurred inside strings that are now such markers, and the
+  `session-owner` account / organization UUIDs, replaced by
+  `00000000-0000-4000-8000-00000000000a` / `...0b`. Consumers: the
+  `code_mode_capture_*` conformance tests in
+  `tests/integration/adapter/claude_code.rs`, the Code Mode case in
+  `tests/integration/resume.rs`, and the `code_mode_capture_*` /
+  `native_restore_is_value_equal_to_the_code_mode_capture` unit tests in
+  `src/adapter/claude_code.rs`.
 
 ### claude_managed_agents (Anthropic API Managed Agents)
 

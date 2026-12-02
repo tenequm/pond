@@ -934,12 +934,11 @@ NULL on non-tool parts (`is_failure` is non-NULL only on tool_result). The \
 verbatim part body lives in `variant_data`; its fields follow the part type, \
 e.g. tool_call carries {call_id, name, params}, tool_result carries {call_id, \
 name, is_failure, result}, text/reasoning carry {text}. FilePart binary \
-payloads are not exposed in SQL. A Claude Code session run in Code Mode has one \
-tool_call per script the model wrote - tool_name 'REPL', its JavaScript in \
-'$.params.code', its result on that call or, when the harness ran it in the \
-background, on the 'Poll' call that follows - and the calls that script made \
-are tool_call / tool_result rows of their own under the usual tool_name, with a \
-call_id starting 'repl_' or 'toolu_cc_'.
+payloads are not exposed in SQL. A Claude Code session run in Code Mode calls \
+one tool, 'REPL', with the script in '$.params.code'; what that script did is \
+recorded by the harness as tool_call / tool_result rows of their own under the \
+usual tool_name, with provenance 'injected'. Count the model's own calls with \
+provenance = 'conversational'.
 Enum literals matter: a wrong value (e.g. 'tool-call') is valid SQL and silently \
 returns zero rows. Discovery from SQL works too: SELECT table_name, column_name, \
 data_type FROM information_schema.columns.

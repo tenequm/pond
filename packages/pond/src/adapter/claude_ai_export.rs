@@ -473,9 +473,10 @@ fn serialize_session(
 /// Best-effort conversation object for a foreign session: the fields
 /// `build_session` and `message_events` read back, from canonical data.
 fn foreign_conversation(session: &crate::sessions::SessionWithMessages) -> Value {
-    let chat_messages: Vec<Value> = session
-        .messages
-        .iter()
+    let mut ordered: Vec<_> = session.messages.iter().collect();
+    ordered.sort_by(|left, right| super::by_timestamp_then_source_order(left, right));
+    let chat_messages: Vec<Value> = ordered
+        .into_iter()
         .map(|message| {
             let sender = match message.message {
                 Message::Assistant { .. } => "assistant",
@@ -523,7 +524,7 @@ fn content_block(part: &Part) -> Value {
             "type": "tool_result",
             "name": extracted_text(name),
             "is_error": is_failure,
-            "content": result,
+            "content": super::foreign_tool_result(result),
         }),
         other => json!({
             "type": "text",

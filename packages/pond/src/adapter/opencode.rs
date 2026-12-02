@@ -2397,7 +2397,7 @@ fn serialize_native(
         return serialize_native_v2(session, &session_raw);
     }
 
-    // Deterministic order: timestamp, then id (peers use the shared comparator).
+    // Deterministic order: timestamp, then source line, then id (the shared comparator).
     let mut ordered = session.messages.clone();
     ordered.sort_by(by_timestamp_then_source_order);
 
@@ -2614,7 +2614,7 @@ fn serialize_foreign(
         "time": { "created": created, "updated": created },
     });
 
-    // Deterministic order: timestamp, then id (peers use the shared comparator).
+    // Deterministic order: timestamp, then source line, then id (the shared comparator).
     let mut ordered = session.messages.clone();
     ordered.sort_by(by_timestamp_then_source_order);
 
@@ -2831,7 +2831,7 @@ mod tests {
     /// session, derived INDEPENDENTLY from the fixture tree files (session json +
     /// message/ + part/ files) - not from any production serializer internal.
     /// Mirrors the DB conformance test's derive-from-raw approach: message order
-    /// matches the serializer's `by_timestamp_then_source_order` (time.created, then id),
+    /// matches the serializer's `by_timestamp_then_source_order` (time.created, then id: no source line here),
     /// parts stay in id/filename order, and every leaf is bounded via
     /// `extract_raw_record` (identity on the small fixture, faithful in general).
     fn expected_envelope_from_tree(tree_base: &std::path::Path, session_id: &str) -> Value {

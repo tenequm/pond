@@ -419,7 +419,7 @@ fn serialize_session(
 ) -> Result<Vec<RestoredFile>, AdapterError> {
     let mut messages: Vec<&MessageWithParts> = session.messages.iter().collect();
     // Every row of a turn shares one `captured_at`, so the recorded source
-    // line is the order; the timestamp/id comparator covers foreign sessions.
+    // line is the order; the shared comparator covers foreign sessions.
     messages.sort_by(|left, right| {
         source_line(left.message.options())
             .cmp(&source_line(right.message.options()))

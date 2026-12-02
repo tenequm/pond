@@ -894,6 +894,18 @@ pub(crate) fn extracted_text(value: &Option<Extracted<String>>) -> &str {
     value.as_deref().map(String::as_str).unwrap_or("")
 }
 
+/// A tool result for a foreign target. Its result slot holds text or content
+/// blocks, so any other structured value travels as JSON text rather than as
+/// an object the target would misread or refuse.
+pub(crate) fn foreign_tool_result(result: &Value) -> Value {
+    let is_block = |item: &Value| item.get("type").is_some_and(Value::is_string);
+    match result {
+        Value::Object(_) => Value::String(compact_json(result)),
+        Value::Array(items) if !items.iter().all(is_block) => Value::String(compact_json(result)),
+        other => other.clone(),
+    }
+}
+
 /// Deterministic message ordering for restore: timestamp, then the row
 /// position the source preserved, then id. A source that stamps a tool call
 /// and its result with one instant would otherwise order the pair by id.
@@ -925,17 +937,16 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        RestoreFidelity, RestoredFile, by_timestamp_then_source_order, validate_path_id,
-        write_restored_files,
+        RestoreFidelity, RestoredFile, by_timestamp_then_source_order, foreign_tool_result,
+        validate_path_id, write_restored_files,
     };
     use crate::{
         sessions::MessageWithParts,
         wire::{Message, ProviderOptions},
     };
 
-    /// Rows a source wrote in one instant keep the order it wrote them in: a
-    /// tool result must not sort ahead of its call because its id is smaller.
-    /// With no preserved position the id still decides, so the order is total.
+    /// Rows a source wrote in one instant keep the order it wrote them in, so
+    /// a result never sorts ahead of its call. Without a position the id decides.
     #[test]
     fn equal_timestamps_restore_in_source_order_before_id_order() {
         let instant = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
@@ -975,6 +986,25 @@ mod tests {
             ids(vec![message("z", None), message("a", None)]),
             ["a", "z"],
         );
+    }
+
+    /// Text and content-block arrays are what a foreign result slot holds; a
+    /// host object or a list of plain values has to arrive as JSON text.
+    #[test]
+    fn foreign_tool_result_keeps_text_and_blocks_and_encodes_the_rest() {
+        use serde_json::json;
+        assert_eq!(foreign_tool_result(&json!("done")), json!("done"));
+        let blocks = json!([{"type": "text", "text": "done"}]);
+        assert_eq!(foreign_tool_result(&blocks), blocks);
+        assert_eq!(
+            foreign_tool_result(&json!({"stdout": "two", "stderr": ""})),
+            json!(r#"{"stderr":"","stdout":"two"}"#),
+        );
+        assert_eq!(
+            foreign_tool_result(&json!([{"name": "Read"}])),
+            json!(r#"[{"name":"Read"}]"#),
+        );
+        assert_eq!(foreign_tool_result(&json!(null)), json!(null));
     }
 
     #[test]

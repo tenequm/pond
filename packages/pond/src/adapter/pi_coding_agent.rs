@@ -348,7 +348,7 @@ fn pi_inner_message(message: &crate::sessions::MessageWithParts) -> Value {
                     extracted_text(call_id).to_owned(),
                     extracted_text(name).to_owned(),
                     *is_failure,
-                    result.clone(),
+                    super::foreign_tool_result(result),
                 ),
                 _ => (String::new(), String::new(), false, Value::Null),
             };

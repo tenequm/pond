@@ -212,7 +212,7 @@ fn codex_payload(message: &crate::sessions::MessageWithParts) -> Value {
                 return json!({
                     "type": "function_call_output",
                     "call_id": extracted_text(call_id),
-                    "output": result,
+                    "output": super::foreign_tool_result(result),
                 });
             }
             PartKind::Reasoning { text }
