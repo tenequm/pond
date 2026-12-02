@@ -24,6 +24,11 @@ use walkdir::WalkDir;
 
 const PI_FIXTURES: &str = "tests/fixtures/adapter/pi-coding-agent/sessions";
 const CLAUDE_FIXTURES: &str = "tests/fixtures/adapter/claude_code/projects";
+const CODE_MODE_FIXTURES: &str = "tests/fixtures/adapter/claude_code/code-mode-projects";
+
+/// The interactive Code Mode capture and the subagent one of its scripts started.
+const CODE_MODE_SESSION: &str = "cd321749-1dca-4978-a9f5-7b109f79eac9";
+const CODE_MODE_CHILD: &str = "cd321749-1dca-4978-a9f5-7b109f79eac9/agent-ae1b7855e6d014ae1";
 
 /// A pi-origin v4 session that also has a child session in the same corpus, so
 /// one store covers native fidelity and lineage.
@@ -192,13 +197,17 @@ fn refusal_paths(doc: &Value) -> Vec<String> {
         .collect()
 }
 
-fn files_of(doc: &Value, session_id: &str) -> Vec<String> {
+fn entry_of<'a>(doc: &'a Value, session_id: &str) -> &'a Value {
     doc["sessions"]
         .as_array()
         .expect("sessions array")
         .iter()
         .find(|entry| entry["session_id"] == session_id)
-        .unwrap_or_else(|| panic!("no entry for {session_id} in {doc}"))["files"]
+        .unwrap_or_else(|| panic!("no entry for {session_id} in {doc}"))
+}
+
+fn files_of(doc: &Value, session_id: &str) -> Vec<String> {
+    entry_of(doc, session_id)["files"]
         .as_array()
         .expect("files array")
         .iter()
@@ -429,6 +438,182 @@ async fn an_ingest_only_client_refuses_with_the_alternative() {
         .expect("reason names the alternative");
     assert!(reason.contains("pi-coding-agent"), "got {reason}");
     assert!(!out_dir.exists(), "a refused resume writes nothing");
+}
+
+/// Claude Code refuses to resume a Code Mode session with the mode off, so a
+/// native restore that says nothing hands the caller a file it cannot open. The
+/// adapter's note has to survive the CLI in both output forms, on the session
+/// that carries the pin and nowhere else.
+#[tokio::test(flavor = "multi_thread")]
+async fn resuming_a_code_mode_session_reports_the_mode_it_needs() {
+    let sandbox = Sandbox::with(&pond::adapter::ClaudeCodeAdapter::new(CODE_MODE_FIXTURES)).await;
+    let notes_of = |doc: &Value, session_id: &str| -> Vec<String> {
+        entry_of(doc, session_id)["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|note| note.as_str().expect("note is text").to_owned())
+            .collect()
+    };
+
+    let out_dir = sandbox.out_dir_at("claude-json");
+    let (code, doc) = sandbox.resume_json(&[
+        CODE_MODE_SESSION,
+        "--to",
+        "claude-code",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    let notes = notes_of(&doc, CODE_MODE_SESSION);
+    assert_eq!(notes.len(), 1, "{doc}");
+    assert!(
+        notes[0].contains("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1"),
+        "{notes:?}",
+    );
+    assert!(
+        notes_of(&doc, CODE_MODE_CHILD).is_empty(),
+        "the subagent transcript carries no pin: {doc}",
+    );
+
+    // "Already resumed" hands back the same files, so it repeats the condition.
+    let (code, refusal) = sandbox.resume_json(&[
+        CODE_MODE_SESSION,
+        "--to",
+        "claude-code",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 3, "{refusal}");
+    assert_eq!(refusal["notes"], serde_json::json!(notes), "{refusal}");
+
+    let out_dir = sandbox.out_dir_at("claude-text");
+    let (code, stdout) = sandbox.resume(&[
+        CODE_MODE_SESSION,
+        "--to",
+        "claude-code",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(stdout.matches("  note: ").count(), 1, "{stdout}");
+    assert!(
+        stdout.contains("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1"),
+        "{stdout}"
+    );
+
+    // A reconstruction never writes the pin back, so it is an ordinary session.
+    let out_dir = sandbox.out_dir_at("codex");
+    let (code, doc) = sandbox.resume_json(&[
+        CODE_MODE_SESSION,
+        "--to",
+        "codex-cli",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(code, 0, "{doc}");
+    assert!(notes_of(&doc, CODE_MODE_SESSION).is_empty(), "{doc}");
+}
+
+/// A Code Mode script call's result is a host object in the store. Each target
+/// has to get it in the shape its result slot takes, never as that object.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_mode_session_restores_tool_results_in_each_targets_shape() {
+    let sandbox = Sandbox::with(&pond::adapter::ClaudeCodeAdapter::new(CODE_MODE_FIXTURES)).await;
+    let restored_rows = |to: &str| -> Vec<Value> {
+        let out_dir = sandbox.out_dir_at(to);
+        let (code, doc) = sandbox.resume_json(&[
+            CODE_MODE_SESSION,
+            "--to",
+            to,
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--format",
+            "json",
+        ]);
+        assert_eq!(code, 0, "{doc}");
+        files_of(&doc, CODE_MODE_SESSION)
+            .iter()
+            .filter(|file| file.ends_with(".jsonl"))
+            .flat_map(|file| {
+                std::fs::read_to_string(file)
+                    .expect("restored file")
+                    .lines()
+                    .map(|line| serde_json::from_str(line).expect("a JSON row"))
+                    .collect::<Vec<Value>>()
+            })
+            .collect()
+    };
+    let all_typed = |value: &Value, allowed: &[&str]| {
+        value.as_array().is_some_and(|items| {
+            items.iter().all(|item| {
+                item["type"]
+                    .as_str()
+                    .is_some_and(|kind| allowed.contains(&kind))
+            })
+        })
+    };
+
+    let outputs: Vec<Value> = restored_rows("codex-cli")
+        .into_iter()
+        .filter(|row| row["payload"]["type"] == "function_call_output")
+        .map(|row| row["payload"]["output"].clone())
+        .collect();
+    assert!(
+        outputs
+            .iter()
+            .any(|output| output.as_str().is_some_and(|text| text.starts_with('{'))),
+        "a host record arrives as JSON text: {outputs:?}",
+    );
+    for output in &outputs {
+        assert!(
+            output.is_string() || all_typed(output, &["input_text"]),
+            "codex reads a string or input_text items, got {output}",
+        );
+    }
+
+    for to in ["pi-coding-agent", "openclaw"] {
+        let contents: Vec<Value> = restored_rows(to)
+            .into_iter()
+            .filter(|row| row["message"]["role"] == "toolResult")
+            .map(|row| row["message"]["content"].clone())
+            .collect();
+        assert!(!contents.is_empty(), "{to} restored no tool results");
+        for content in &contents {
+            assert!(
+                all_typed(content, &["text", "image"]),
+                "{to} reads an array of text and image blocks, got {content}",
+            );
+        }
+    }
+
+    let contents: Vec<Value> = restored_rows("claude-desktop-app")
+        .into_iter()
+        .flat_map(|row| {
+            row["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| block["content"].clone())
+        .collect();
+    assert!(
+        !contents.is_empty(),
+        "claude-desktop-app restored no tool results"
+    );
+    for content in &contents {
+        assert!(
+            content.is_string() || all_typed(content, &["text", "image", "tool_reference"]),
+            "Claude reads a string or its own blocks, got {content}",
+        );
+    }
 }
 
 /// The relative layout `--out-dir` gets filled with, learned by restoring once

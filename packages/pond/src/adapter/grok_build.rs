@@ -32,8 +32,8 @@ use serde_json::{Value, json};
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYieldStream, DiscoverFuture, Env, PlanFuture,
-    RestoreFidelity, RestoredFile, SkipOracle, SourceWatermark, by_timestamp_then_id, config_path,
-    empty_options,
+    RestoreFidelity, RestoredFile, SkipOracle, SourceWatermark, by_timestamp_then_source_order,
+    config_path, empty_options,
     extract::{extract_self_str, extract_str},
     extracted_text,
     jsonl::{
@@ -717,11 +717,11 @@ fn serialize_session(
 ) -> Result<Vec<RestoredFile>, AdapterError> {
     let mut messages: Vec<&MessageWithParts> = session.messages.iter().collect();
     // The recorded source line is the order (one line, one message); the
-    // timestamp/id comparator covers foreign sessions.
+    // shared comparator covers foreign sessions.
     messages.sort_by(|left, right| {
         source_line(left.message.options())
             .cmp(&source_line(right.message.options()))
-            .then_with(|| by_timestamp_then_id(left, right))
+            .then_with(|| by_timestamp_then_source_order(left, right))
     });
     let source = session.session.options.get("source");
     let bucket = source

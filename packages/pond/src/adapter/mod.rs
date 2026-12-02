@@ -130,6 +130,10 @@ pub struct RestoredFile {
     /// native may be impossible on older logs; the signal lets the CLI warn
     /// rather than silently degrade.
     pub actual_fidelity: RestoreFidelity,
+    /// What the target client needs before it will open this file, when that
+    /// is more than opening it. The text lives with the adapter that owns it so
+    /// the CLI carries no per-adapter advice.
+    pub note: Option<String>,
 }
 
 impl RestoredFile {
@@ -142,6 +146,7 @@ impl RestoredFile {
             relative_path: relative_path.into(),
             bytes,
             actual_fidelity,
+            note: None,
         }
     }
 }
@@ -889,15 +894,58 @@ pub(crate) fn extracted_text(value: &Option<Extracted<String>>) -> &str {
     value.as_deref().map(String::as_str).unwrap_or("")
 }
 
-/// Deterministic message ordering for restore: timestamp, then id as a
-/// tiebreaker so equal-timestamp messages always serialize in a stable order.
-pub(crate) fn by_timestamp_then_id(
+/// A tool result as the text a foreign target can hold: a string is one piece,
+/// an array of text blocks (whatever the source calls them) one per block, null
+/// none, and any other value its JSON.
+pub(crate) fn foreign_tool_result_texts(result: &Value) -> Vec<String> {
+    fn block_text(item: &Value) -> Option<&str> {
+        let kind = item.get("type").and_then(Value::as_str)?;
+        kind.ends_with("text")
+            .then(|| item.get("text").and_then(Value::as_str))
+            .flatten()
+    }
+    match result {
+        Value::Null => Vec::new(),
+        Value::String(text) => vec![text.clone()],
+        Value::Array(items) => items
+            .iter()
+            .map(block_text)
+            .collect::<Option<Vec<_>>>()
+            .map(|texts| texts.into_iter().map(str::to_owned).collect())
+            .unwrap_or_else(|| vec![compact_json(result)]),
+        other => vec![compact_json(other)],
+    }
+}
+
+/// [`foreign_tool_result_texts`] for a target whose result slot takes a string
+/// or its own text blocks: one piece is the string, several keep their
+/// boundaries as blocks of the target's `block_type`.
+pub(crate) fn foreign_tool_result_text_or_blocks(result: &Value, block_type: &str) -> Value {
+    let mut texts = foreign_tool_result_texts(result);
+    match texts.len() {
+        0 => Value::String(String::new()),
+        1 => Value::String(texts.remove(0)),
+        _ => texts
+            .into_iter()
+            .map(|text| serde_json::json!({"type": block_type, "text": text}))
+            .collect(),
+    }
+}
+
+/// Deterministic message ordering for restore: timestamp, then the row
+/// position the source preserved, then id. A source that stamps a tool call
+/// and its result with one instant would otherwise order the pair by id.
+pub(crate) fn by_timestamp_then_source_order(
     left: &MessageWithParts,
     right: &MessageWithParts,
 ) -> std::cmp::Ordering {
     left.message
         .timestamp()
         .cmp(&right.message.timestamp())
+        .then_with(|| {
+            jsonl::source_line(left.message.options())
+                .cmp(&jsonl::source_line(right.message.options()))
+        })
         .then_with(|| left.message.id().cmp(right.message.id()))
 }
 
@@ -914,7 +962,95 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::{RestoreFidelity, RestoredFile, validate_path_id, write_restored_files};
+    use super::{
+        RestoreFidelity, RestoredFile, by_timestamp_then_source_order,
+        foreign_tool_result_text_or_blocks, foreign_tool_result_texts, validate_path_id,
+        write_restored_files,
+    };
+    use crate::{
+        sessions::MessageWithParts,
+        wire::{Message, ProviderOptions},
+    };
+
+    /// Rows a source wrote in one instant keep the order it wrote them in, so
+    /// a result never sorts ahead of its call. Without a position the id decides.
+    #[test]
+    fn equal_timestamps_restore_in_source_order_before_id_order() {
+        let instant = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .expect("valid timestamp")
+            .to_utc();
+        let message = |id: &str, line: Option<u64>| {
+            let mut options = ProviderOptions::new();
+            if let Some(line) = line {
+                options.insert("source".to_owned(), serde_json::json!({ "line": line }));
+            }
+            MessageWithParts {
+                message: Message::Tool {
+                    id: id.to_owned(),
+                    session_id: "s".to_owned(),
+                    timestamp: instant,
+                    options,
+                },
+                parts: Vec::new(),
+            }
+        };
+        let ids = |mut messages: Vec<MessageWithParts>| {
+            messages.sort_by(by_timestamp_then_source_order);
+            messages
+                .iter()
+                .map(|stored| stored.message.id().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            ids(vec![
+                message("a-result", Some(2)),
+                message("z-call", Some(1))
+            ]),
+            ["z-call", "a-result"],
+        );
+        assert_eq!(
+            ids(vec![message("z", None), message("a", None)]),
+            ["a", "z"],
+        );
+    }
+
+    /// Every source's text blocks read as text; a host object or a list that
+    /// is not all text blocks has to arrive as JSON text, never as a structure.
+    #[test]
+    fn foreign_tool_result_texts_reads_text_blocks_and_encodes_the_rest() {
+        use serde_json::json;
+        assert_eq!(foreign_tool_result_texts(&json!("done")), ["done"]);
+        assert_eq!(
+            foreign_tool_result_texts(&json!([
+                {"type": "text", "text": "one"},
+                {"type": "input_text", "text": "two"},
+            ])),
+            ["one", "two"],
+        );
+        assert_eq!(
+            foreign_tool_result_texts(&json!({"stdout": "two", "stderr": ""})),
+            [r#"{"stderr":"","stdout":"two"}"#],
+        );
+        let mixed = json!([{"type": "text", "text": "one"}, {"type": "image", "data": "aGk="}]);
+        assert_eq!(foreign_tool_result_texts(&mixed), [mixed.to_string()]);
+        assert!(foreign_tool_result_texts(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn one_piece_is_a_string_and_several_are_the_targets_blocks() {
+        use serde_json::json;
+        let encode = |result| foreign_tool_result_text_or_blocks(&result, "input_text");
+        assert_eq!(encode(json!(null)), json!(""));
+        assert_eq!(
+            encode(json!([{"type": "text", "text": "one"}])),
+            json!("one")
+        );
+        assert_eq!(
+            encode(json!([{"type": "text", "text": "one"}, {"type": "text", "text": "two"}])),
+            json!([{"type": "input_text", "text": "one"}, {"type": "input_text", "text": "two"}]),
+        );
+    }
 
     #[test]
     fn validate_path_id_refuses_windows_hostile_segments() {

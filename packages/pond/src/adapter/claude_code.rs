@@ -23,8 +23,8 @@ use crate::{
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYieldStream, DiscoverFuture, Env,
-    RestoreFidelity, RestoredFile, SkipOracle, by_timestamp_then_id, compact_json, config_path,
-    empty_options,
+    RestoreFidelity, RestoredFile, SkipOracle, by_timestamp_then_source_order, compact_json,
+    config_path, empty_options,
     extract::{
         Extracted, Source, extract_compact_repr, extract_raw_record, extract_self_str, extract_str,
     },
@@ -99,7 +99,39 @@ fn serialize_session(
     session: &crate::sessions::SessionWithMessages,
     fidelity: RestoreFidelity,
 ) -> Result<Vec<RestoredFile>, AdapterError> {
-    claude_serialize(NAME, session, fidelity, claude_relative_path(session))
+    let mut files = claude_serialize(NAME, session, fidelity, claude_relative_path(session))?;
+    // Only a native replay writes the `repl-mode` record back, so only it is
+    // bound to the mode; a reconstruction is an ordinary session.
+    if let Some(transcript) = files.first_mut()
+        && transcript.actual_fidelity == RestoreFidelity::Native
+        && started_in_code_mode(session)
+    {
+        transcript.note = Some(
+            "started in Code Mode: Claude Code resumes it only with \
+             CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 set"
+                .to_owned(),
+        );
+    }
+    Ok(files)
+}
+
+/// Claude Code pins a session to the mode it started in and refuses to resume
+/// a Code Mode one with the mode off; the `repl-mode` record is that pin.
+fn started_in_code_mode(session: &crate::sessions::SessionWithMessages) -> bool {
+    session.messages.iter().any(|message| {
+        message
+            .message
+            .options()
+            .get("source")
+            .is_some_and(|source| {
+                source.get("raw_type").and_then(Value::as_str) == Some("repl-mode")
+                    && source
+                        .get("raw_record")
+                        .and_then(|record| record.get("replMode"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+            })
+    })
 }
 
 /// Shared claude-JSONL restore: build the transcript records (native replays
@@ -119,10 +151,10 @@ pub(crate) fn claude_serialize(
         messages.sort_by(|left, right| {
             source_line(left.message.options())
                 .cmp(&source_line(right.message.options()))
-                .then_with(|| by_timestamp_then_id(left, right))
+                .then_with(|| by_timestamp_then_source_order(left, right))
         });
     } else {
-        messages.sort_by(by_timestamp_then_id);
+        messages.sort_by(by_timestamp_then_source_order);
     }
     // Native replays the verbatim `options.source.raw_record`; `claude_record`
     // below is foreign-only. Replay echoes a frozen snapshot - safe only while
@@ -367,7 +399,7 @@ fn claude_part(part: &Part) -> Value {
             "type": "tool_result",
             "tool_use_id": extracted_text(call_id),
             "is_error": is_failure,
-            "content": result,
+            "content": tool_result_content(result),
         }),
         PartKind::File {
             media_type,
@@ -905,102 +937,112 @@ fn message_events(
         .ok_or_else(|| "message missing role".to_owned())?;
     let content = message_value.get("content").unwrap_or(&Value::Null);
     let mut parts = Vec::new();
-    let message = match (role, content) {
-        ("user", Value::String(text)) => {
-            // spec.md#model-part-provenance: a user-slot turn is conversation only
-            // when it is a genuine human prompt; harness-injected wrappers and
-            // `isMeta` rows are scaffolding.
-            let provenance = user_text_provenance(row, text);
-            parts.push(text_part(
-                session_id,
-                uuid,
-                0,
-                extract_self_str(content),
-                provenance,
-            ));
-            Message::User {
-                id: uuid.to_owned(),
-                session_id: session_id.to_owned(),
-                timestamp,
-                options: row_options(row, line),
-            }
-        }
-        ("user", Value::Array(items)) if items.iter().all(is_tool_result) => {
-            let source_tool_result = row.get("toolUseResult").cloned();
-            parts.extend(items.iter().enumerate().map(|(ordinal, item)| {
-                tool_result_part(
+    let message =
+        match (role, content) {
+            ("user", Value::String(text)) => {
+                // spec.md#model-part-provenance: a user-slot turn is conversation only
+                // when it is a genuine human prompt; harness-injected wrappers and
+                // `isMeta` rows are scaffolding.
+                let provenance = user_text_provenance(row, text);
+                parts.push(text_part(
                     session_id,
                     uuid,
-                    ordinal,
-                    item,
-                    source_tool_result.as_ref(),
-                    state,
-                )
-            }));
-            Message::Tool {
+                    0,
+                    extract_self_str(content),
+                    provenance,
+                ));
+                Message::User {
+                    id: uuid.to_owned(),
+                    session_id: session_id.to_owned(),
+                    timestamp,
+                    options: row_options(row, line),
+                }
+            }
+            // An empty content array is a harness wake, not a turn. `all` below is
+            // vacuously true for it, which would store a tool message with no result.
+            ("user", Value::Array(items)) if items.is_empty() => Message::System {
                 id: uuid.to_owned(),
                 session_id: session_id.to_owned(),
                 timestamp,
+                content: None,
                 options: row_options(row, line),
+            },
+            ("user", Value::Array(items)) if items.iter().all(is_tool_result) => {
+                let source_tool_result = row.get("toolUseResult");
+                let host_only = is_host_only_row(row);
+                parts.extend(items.iter().enumerate().map(|(ordinal, item)| {
+                    tool_result_part(
+                        session_id,
+                        uuid,
+                        ordinal,
+                        item,
+                        source_tool_result,
+                        host_only,
+                        state,
+                    )
+                }));
+                Message::Tool {
+                    id: uuid.to_owned(),
+                    session_id: session_id.to_owned(),
+                    timestamp,
+                    options: row_options(row, line),
+                }
             }
-        }
-        ("user", Value::Array(items)) => {
-            // Classify the whole user message once: v1 claude-code never mixes
-            // provenance within a single message (spec.md#model-part-provenance).
-            let provenance = user_array_provenance(row, items);
-            parts.extend(items.iter().enumerate().map(|(ordinal, item)| {
-                user_part(session_id, uuid, ordinal, item, state, provenance)
-            }));
-            Message::User {
+            ("user", Value::Array(items)) => {
+                // Classify the whole user message once: v1 claude-code never mixes
+                // provenance within a single message (spec.md#model-part-provenance).
+                let provenance = user_array_provenance(row, items);
+                parts.extend(items.iter().enumerate().map(|(ordinal, item)| {
+                    user_part(session_id, uuid, ordinal, item, state, provenance)
+                }));
+                Message::User {
+                    id: uuid.to_owned(),
+                    session_id: session_id.to_owned(),
+                    timestamp,
+                    options: row_options(row, line),
+                }
+            }
+            ("assistant", Value::Array(items)) => {
+                let host_only = is_host_only_row(row);
+                parts.extend(items.iter().enumerate().map(|(ordinal, item)| {
+                    assistant_part(session_id, uuid, ordinal, item, host_only)
+                }));
+                Message::Assistant {
+                    id: uuid.to_owned(),
+                    session_id: session_id.to_owned(),
+                    timestamp,
+                    options: assistant_options(row, message_value, line),
+                }
+            }
+            ("system", Value::String(_)) => Message::System {
                 id: uuid.to_owned(),
                 session_id: session_id.to_owned(),
                 timestamp,
+                content: extract_self_str(content),
                 options: row_options(row, line),
-            }
-        }
-        ("assistant", Value::Array(items)) => {
-            parts.extend(
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(ordinal, item)| assistant_part(session_id, uuid, ordinal, item)),
-            );
-            Message::Assistant {
+            },
+            ("system", _) => Message::System {
                 id: uuid.to_owned(),
                 session_id: session_id.to_owned(),
                 timestamp,
-                options: assistant_options(row, message_value, line),
-            }
-        }
-        ("system", Value::String(_)) => Message::System {
-            id: uuid.to_owned(),
-            session_id: session_id.to_owned(),
-            timestamp,
-            content: extract_self_str(content),
-            options: row_options(row, line),
-        },
-        ("system", _) => Message::System {
-            id: uuid.to_owned(),
-            session_id: session_id.to_owned(),
-            timestamp,
-            // Fallback for system messages without a string content: serialize
-            // the structured body as JSON. This is not a synthesized value
-            // (the row genuinely had this content), just a lossless string
-            // encoding of structured data.
-            content: Some(extract_compact_repr(message_value)),
-            options: row_options(row, line),
-        },
-        // spec.md#adapters rule-3: a record that maps to no typed Message is
-        // carried whole as a system-role Message, not rejected, so an unknown or
-        // future role stays lossless (the full row lives in options.raw_record).
-        _ => Message::System {
-            id: uuid.to_owned(),
-            session_id: session_id.to_owned(),
-            timestamp,
-            content: Some(extract_compact_repr(message_value)),
-            options: row_options(row, line),
-        },
-    };
+                // Fallback for system messages without a string content: serialize
+                // the structured body as JSON. This is not a synthesized value
+                // (the row genuinely had this content), just a lossless string
+                // encoding of structured data.
+                content: Some(extract_compact_repr(message_value)),
+                options: row_options(row, line),
+            },
+            // spec.md#adapters rule-3: a record that maps to no typed Message is
+            // carried whole as a system-role Message, not rejected, so an unknown or
+            // future role stays lossless (the full row lives in options.raw_record).
+            _ => Message::System {
+                id: uuid.to_owned(),
+                session_id: session_id.to_owned(),
+                timestamp,
+                content: Some(extract_compact_repr(message_value)),
+                options: row_options(row, line),
+            },
+        };
 
     let mut events = Vec::with_capacity(parts.len() + 1);
     events.push(IngestEvent::Message(message));
@@ -1046,7 +1088,7 @@ fn user_part(
             file_part(session_id, message_id, ordinal, value, provenance)
         }
         Some("tool_result") => {
-            tool_result_part(session_id, message_id, ordinal, value, None, state)
+            tool_result_part(session_id, message_id, ordinal, value, None, false, state)
         }
         // Unknown user part shapes: preserve the raw JSON in the Text slot
         // rather than dropping. This is not a synthesized value - it's a
@@ -1061,10 +1103,40 @@ fn user_part(
     }
 }
 
-fn assistant_part(session_id: &str, message_id: &str, ordinal: usize, value: &Value) -> Part {
+/// A tool result in a Claude `tool_result.content` slot, which takes a string
+/// or Claude's own blocks: such an array is kept, anything else arrives as text.
+pub(super) fn tool_result_content(result: &Value) -> Value {
+    let is_claude_block = |item: &Value| match item.get("type").and_then(Value::as_str) {
+        Some("text") => item.get("text").is_some_and(Value::is_string),
+        Some("image" | "document") => item.get("source").is_some_and(Value::is_object),
+        Some("search_result" | "tool_reference") => true,
+        _ => false,
+    };
+    match result {
+        Value::Array(items) if !items.is_empty() && items.iter().all(is_claude_block) => {
+            result.clone()
+        }
+        other => super::foreign_tool_result_text_or_blocks(other, "text"),
+    }
+}
+
+/// A row flagged `isVirtual`: Claude Code wrote it to show what a Code Mode
+/// script did, so neither half of the pair came from the model.
+fn is_host_only_row(row: &Value) -> bool {
+    row.get("isVirtual").and_then(Value::as_bool) == Some(true)
+}
+
+fn assistant_part(
+    session_id: &str,
+    message_id: &str,
+    ordinal: usize,
+    value: &Value,
+    host_only: bool,
+) -> Part {
     // spec.md#model-part-provenance: assistant content - text, reasoning, tool calls -
-    // is model-authored, hence conversational. `tool_result` parts never appear
-    // on an assistant message.
+    // is model-authored, hence conversational, except a tool call on a host-only
+    // row, which the harness wrote. `tool_result` parts never appear on an
+    // assistant message.
     match value.get("type").and_then(Value::as_str) {
         Some("text") => text_part(
             session_id,
@@ -1089,7 +1161,11 @@ fn assistant_part(session_id: &str, message_id: &str, ordinal: usize, value: &Va
             id: part_id(message_id, ordinal),
             message_id: message_id.to_owned(),
             ordinal: part_ordinal(ordinal),
-            provenance: Provenance::Conversational,
+            provenance: if host_only {
+                Provenance::Injected
+            } else {
+                Provenance::Conversational
+            },
             options: empty_options(),
             kind: PartKind::ToolCall {
                 call_id: extract_str(value, "id"),
@@ -1146,6 +1222,7 @@ fn tool_result_part(
     ordinal: usize,
     value: &Value,
     source_tool_result: Option<&Value>,
+    host_only: bool,
     state: &FileState,
 ) -> Part {
     let call_id = extract_str(value, "tool_use_id");
@@ -1158,11 +1235,16 @@ fn tool_result_part(
         .str_field("tool_use_id")
         .and_then(|id| state.tool_call_names.get(id))
         .cloned();
-    let result = value
-        .get("content")
-        .cloned()
-        .or_else(|| source_tool_result.cloned())
-        .unwrap_or(Value::Null);
+    let content = value.get("content");
+    let host_result = source_tool_result.filter(|result| !result.is_null());
+    // A call a Code Mode script made is a host-only (`isVirtual`) row: the model
+    // never read its result, so a successful one has an empty `content` and the
+    // output exists only in `toolUseResult`.
+    let result = match (content, host_result) {
+        (Some(Value::String(text)), Some(host)) if host_only && text.is_empty() => host.clone(),
+        (Some(content), _) => content.clone(),
+        (None, host) => host.cloned().unwrap_or(Value::Null),
+    };
     Part {
         session_id: session_id.to_owned(),
         id: part_id(message_id, ordinal),
@@ -2482,6 +2564,342 @@ mod tests {
             }
         }
         assert!(saw_call && saw_result, "both parts must be present");
+        Ok(())
+    }
+
+    fn write_session(corpus: &Path, session_uuid: &str, rows: &[Value]) -> anyhow::Result<()> {
+        let project_dir = corpus.join("-tmp-pond-test");
+        std::fs::create_dir_all(&project_dir)?;
+        let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(project_dir.join(format!("{session_uuid}.jsonl")), body)?;
+        Ok(())
+    }
+
+    /// A successful host-only row has an empty `content` and its output only in
+    /// `toolUseResult`, so that is the canonical result. A failed one keeps its
+    /// text, and an ordinary row's empty `content` is left alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_mode_script_call_result_comes_from_the_host_record() -> anyhow::Result<()> {
+        let corpus = TempDir::new()?;
+        let session_uuid = "55555555-5555-5555-5555-555555555555";
+        let result_row = |uuid: &str, call_id: &str, content: &str, extra: Value| {
+            let mut row = serde_json::json!({
+                "type": "user",
+                "uuid": uuid,
+                "sessionId": session_uuid,
+                "cwd": "/tmp/pond-test",
+                "timestamp": "2026-12-01T00:00:01.000Z",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": call_id, "content": content}],
+                },
+            });
+            row.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            row
+        };
+        let host_output = serde_json::json!({"stdout": "two", "stderr": "", "interrupted": false});
+        write_session(
+            corpus.path(),
+            session_uuid,
+            &[
+                serde_json::json!({
+                    "type": "user",
+                    "uuid": "u-prompt",
+                    "sessionId": session_uuid,
+                    "cwd": "/tmp/pond-test",
+                    "timestamp": "2026-12-01T00:00:00.000Z",
+                    "message": {"role": "user", "content": "run it"},
+                }),
+                result_row(
+                    "u-ok",
+                    "repl_ok",
+                    "",
+                    serde_json::json!({"isVirtual": true, "toolUseResult": host_output}),
+                ),
+                result_row(
+                    "u-failed",
+                    "repl_failed",
+                    "Exit code 1",
+                    serde_json::json!({"isVirtual": true}),
+                ),
+                result_row(
+                    "u-ordinary",
+                    "toolu_ordinary",
+                    "",
+                    serde_json::json!({"toolUseResult": host_output}),
+                ),
+            ],
+        )?;
+
+        let store_dir = TempDir::new()?;
+        let store = Store::open_local(store_dir.path()).await?;
+        let adapter = ClaudeCodeAdapter::new(corpus.path());
+        ingest_adapter(&store, &adapter, &crate::adapter::NoopOracle, |_| {}).await?;
+        let session = store
+            .get_session(session_uuid)
+            .await?
+            .expect("session ingests");
+
+        let results: HashMap<String, Value> = session
+            .messages
+            .iter()
+            .flat_map(|stored| &stored.parts)
+            .filter_map(|part| match &part.kind {
+                PartKind::ToolResult {
+                    call_id: Some(call_id),
+                    result,
+                    ..
+                } => Some((call_id.as_str().to_owned(), result.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results["repl_ok"], host_output);
+        assert_eq!(results["repl_failed"], serde_json::json!("Exit code 1"));
+        assert_eq!(results["toolu_ordinary"], serde_json::json!(""));
+        Ok(())
+    }
+
+    /// Claude Code refuses to resume a Code Mode session with the mode off, so
+    /// a native restore - the only one that writes the `repl-mode` pin back -
+    /// has to say so. A reconstruction and an ordinary session carry no note.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_restore_of_a_code_mode_session_names_the_mode_it_needs() -> anyhow::Result<()> {
+        let corpus = TempDir::new()?;
+        let code_mode = "66666666-6666-6666-6666-666666666666";
+        let ordinary = "77777777-7777-7777-7777-777777777777";
+        let prompt = |session_uuid: &str| {
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-prompt",
+                "sessionId": session_uuid,
+                "cwd": "/tmp/pond-test",
+                "timestamp": "2026-12-01T00:00:00.000Z",
+                "message": {"role": "user", "content": "hi"},
+            })
+        };
+        write_session(
+            corpus.path(),
+            code_mode,
+            &[
+                serde_json::json!({"type": "repl-mode", "replMode": true, "sessionId": code_mode}),
+                prompt(code_mode),
+            ],
+        )?;
+        write_session(
+            corpus.path(),
+            ordinary,
+            &[
+                serde_json::json!({"type": "repl-mode", "replMode": false, "sessionId": ordinary}),
+                prompt(ordinary),
+            ],
+        )?;
+
+        let store_dir = TempDir::new()?;
+        let store = Store::open_local(store_dir.path()).await?;
+        let adapter = ClaudeCodeAdapter::new(corpus.path());
+        ingest_adapter(&store, &adapter, &crate::adapter::NoopOracle, |_| {}).await?;
+
+        let pinned = store.get_session(code_mode).await?.expect("ingested");
+        let native = serialize_session(&pinned, RestoreFidelity::Native)?;
+        let note = native[0].note.as_deref().expect("a Code Mode note");
+        assert!(
+            note.contains("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1"),
+            "the note must name the switch, got {note:?}",
+        );
+        let foreign = serialize_session(&pinned, RestoreFidelity::Foreign)?;
+        assert_eq!(foreign[0].note, None, "a reconstruction is not pinned");
+
+        let plain = store.get_session(ordinary).await?.expect("ingested");
+        let files = serialize_session(&plain, RestoreFidelity::Native)?;
+        assert_eq!(files[0].note, None);
+        Ok(())
+    }
+
+    fn code_mode_fixture_root() -> std::path::PathBuf {
+        crate::adapter::test_support::manifest_dir()
+            .join("tests/fixtures/adapter/claude_code/code-mode-projects")
+    }
+
+    /// The Code Mode captures restore value-equal file by file: the `repl-mode`
+    /// pin, the uuid-less journal rows and the subagent sidecar included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_restore_is_value_equal_to_the_code_mode_capture() -> anyhow::Result<()> {
+        let adapter = ClaudeCodeAdapter::new(code_mode_fixture_root());
+        crate::adapter::test_support::assert_native_restore(
+            &ClaudeCodeFactory,
+            &adapter,
+            &code_mode_fixture_root(),
+        )
+        .await
+    }
+
+    /// Every call a script made comes back paired and marked as the harness's
+    /// row, its result the host record for a success and the text for a
+    /// failure. The scripts themselves stay the model's calls.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn code_mode_capture_script_calls_match_their_source_rows() -> anyhow::Result<()> {
+        let root = code_mode_fixture_root();
+        let mut expected_calls: HashMap<String, String> = HashMap::new();
+        let mut expected_results: HashMap<String, (Value, bool)> = HashMap::new();
+        for transcript in [
+            "-private-tmp-cc-codemode-fixture-work/959e5466-b5bb-46aa-a6f9-cb0a10c3d26c.jsonl",
+            "-private-tmp-cc-codemode-fixture-tui-work/cd321749-1dca-4978-a9f5-7b109f79eac9.jsonl",
+            "-private-tmp-cc-codemode-fixture-tui-work/cd321749-1dca-4978-a9f5-7b109f79eac9/subagents/agent-ae1b7855e6d014ae1.jsonl",
+        ] {
+            for line in std::fs::read_to_string(root.join(transcript))?.lines() {
+                let row: Value = serde_json::from_str(line)?;
+                if row["isVirtual"] != json!(true) {
+                    continue;
+                }
+                for block in row["message"]["content"].as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("tool_use") => {
+                            let id = block["id"].as_str().expect("call id").to_owned();
+                            expected_calls
+                                .insert(id, block["name"].as_str().expect("name").to_owned());
+                        }
+                        Some("tool_result") => {
+                            let id = block["tool_use_id"].as_str().expect("result id").to_owned();
+                            let failed = block["is_error"] == json!(true);
+                            let host = &row["toolUseResult"];
+                            let result = if block["content"] == json!("") && !host.is_null() {
+                                host.clone()
+                            } else {
+                                block["content"].clone()
+                            };
+                            expected_results.insert(id, (result, failed));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // 7 headless, 7 interactive, 2 in the subagent (fixture README census).
+        assert_eq!(expected_calls.len(), 16);
+        assert_eq!(expected_results.len(), 16);
+
+        let store_dir = TempDir::new()?;
+        let store = Store::open_local(store_dir.path()).await?;
+        let adapter = ClaudeCodeAdapter::new(&root);
+        ingest_adapter(&store, &adapter, &crate::adapter::NoopOracle, |_| {}).await?;
+
+        let (mut calls, mut results, mut scripts) = (0, 0, 0);
+        for id in store.session_ids().await? {
+            let session = store.get_session(&id).await?.expect("ingested");
+            for part in session.messages.iter().flat_map(|stored| &stored.parts) {
+                match &part.kind {
+                    PartKind::ToolCall {
+                        call_id: Some(call_id),
+                        name,
+                        ..
+                    } => {
+                        let name = name.as_ref().map(|name| name.as_str());
+                        if let Some(expected) = expected_calls.get(call_id.as_str()) {
+                            calls += 1;
+                            assert_eq!(name, Some(expected.as_str()));
+                            assert_eq!(part.provenance, Provenance::Injected, "{expected}");
+                        } else if name == Some("REPL") {
+                            scripts += 1;
+                            assert_eq!(part.provenance, Provenance::Conversational);
+                        }
+                    }
+                    PartKind::ToolResult {
+                        call_id: Some(call_id),
+                        name,
+                        is_failure,
+                        result,
+                    } => {
+                        let Some((expected, failed)) = expected_results.get(call_id.as_str())
+                        else {
+                            continue;
+                        };
+                        results += 1;
+                        assert_eq!(result, expected, "{}", call_id.as_str());
+                        assert_eq!(is_failure, failed, "{}", call_id.as_str());
+                        assert_eq!(
+                            name.as_ref().map(|name| name.as_str()),
+                            expected_calls.get(call_id.as_str()).map(String::as_str),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!((calls, results), (16, 16));
+        // Two scripts per parent session, one in the subagent.
+        assert_eq!(scripts, 5);
+        Ok(())
+    }
+
+    /// Claude's own blocks pass through; another client's text blocks and a
+    /// host object arrive as text, since the slot takes nothing else.
+    #[test]
+    fn tool_result_content_keeps_claude_blocks_and_turns_the_rest_into_text() {
+        let own = json!([
+            {"type": "text", "text": "one"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+        ]);
+        assert_eq!(tool_result_content(&own), own);
+        assert_eq!(
+            tool_result_content(&json!([{"type": "input_text", "text": "from codex"}])),
+            json!("from codex"),
+        );
+        assert_eq!(
+            tool_result_content(
+                &json!([{"type": "image", "data": "aGk=", "mimeType": "image/png"}])
+            ),
+            json!(r#"[{"data":"aGk=","mimeType":"image/png","type":"image"}]"#),
+        );
+        assert_eq!(
+            tool_result_content(&json!({"stdout": "x"})),
+            json!(r#"{"stdout":"x"}"#)
+        );
+    }
+
+    /// An empty content array is a harness wake and stays a carrier: as a tool
+    /// message with no result it restores elsewhere as a result with no call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_user_content_is_a_carrier_not_a_tool_message() -> anyhow::Result<()> {
+        let corpus = TempDir::new()?;
+        let session_uuid = "88888888-8888-8888-8888-888888888888";
+        let row = |uuid: &str, content: Value, extra: Value| {
+            let mut row = serde_json::json!({
+                "type": "user",
+                "uuid": uuid,
+                "sessionId": session_uuid,
+                "cwd": "/tmp/pond-test",
+                "timestamp": "2026-12-01T00:00:00.000Z",
+                "message": {"role": "user", "content": content},
+            });
+            row.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            row
+        };
+        write_session(
+            corpus.path(),
+            session_uuid,
+            &[
+                row("u-prompt", json!("hi"), json!({})),
+                row("u-wake", json!([]), json!({"isMeta": true})),
+            ],
+        )?;
+
+        let store_dir = TempDir::new()?;
+        let store = Store::open_local(store_dir.path()).await?;
+        let adapter = ClaudeCodeAdapter::new(corpus.path());
+        ingest_adapter(&store, &adapter, &crate::adapter::NoopOracle, |_| {}).await?;
+        let session = store.get_session(session_uuid).await?.expect("ingested");
+
+        let wake = session
+            .messages
+            .iter()
+            .find(|stored| stored.message.id() == "u-wake")
+            .expect("the wake row is kept");
+        assert!(matches!(wake.message, Message::System { .. }));
+        assert!(wake.parts.is_empty());
         Ok(())
     }
 

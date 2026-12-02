@@ -50,8 +50,8 @@ use crate::{
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYieldStream, DiscoverFuture, Env,
-    RestoreFidelity, RestoredFile, SkipOracle, by_timestamp_then_id, compact_json, config_path,
-    empty_options,
+    RestoreFidelity, RestoredFile, SkipOracle, by_timestamp_then_source_order, compact_json,
+    config_path, empty_options,
     extract::{
         Extracted, extract_compact_repr, extract_raw_record, extract_self_str, extract_str,
         extract_str_range, json_or_string,
@@ -112,7 +112,7 @@ fn serialize_session(
         records.push(codex_session_meta(session));
     }
     let mut messages = session.messages.clone();
-    messages.sort_by(by_timestamp_then_id);
+    messages.sort_by(by_timestamp_then_source_order);
     for message in &messages {
         if fidelity == RestoreFidelity::Native
             && let Some(raw) = raw_record(message.message.options())
@@ -212,7 +212,8 @@ fn codex_payload(message: &crate::sessions::MessageWithParts) -> Value {
                 return json!({
                     "type": "function_call_output",
                     "call_id": extracted_text(call_id),
-                    "output": result,
+                    // Codex reads a string or its own `input_text` items here.
+                    "output": super::foreign_tool_result_text_or_blocks(result, "input_text"),
                 });
             }
             PartKind::Reasoning { text }
