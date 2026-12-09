@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.22.0](https://github.com/tenequm/pond/compare/v0.21.1...v0.22.0) - 2026-12-09
+
+### <!-- 0 -->🛠 Breaking Changes
+- **dream:** [**breaking**] schedule operator commands with pond dream ([#395](https://github.com/tenequm/pond/pull/395)) ([3f0dbd9](https://github.com/tenequm/pond/commit/3f0dbd9e97aa992730202615fa406fc0e2708a9c))
+  Schedule executables in config.toml and register pond dream run with
+  your OS scheduler. Run a dream by key in the foreground, or use pond
+  dream list and pond status to see its schedule, activity, last result
+  and configuration problems.
+
+### <!-- 2 -->🐛 Bug Fixes
+- **hermes:** ingest gateway resets as new chats, not subagent spawns ([#389](https://github.com/tenequm/pond/pull/389)) ([b17bae6](https://github.com/tenequm/pond/commit/b17bae65670357c04dd5951127eb2697216f9849))
+  Hermes gateway resets (`/new`, `/stop`, idle, daily) now ingest as plain
+  `hermes` chats that default search finds, and a subagent spawned before
+  its chat was compacted stays a subagent. Already-stored sessions keep
+  their old label; reach them via `pond_search` with `source_agent`
+  `hermes/subagent`.
+
+**Full Changelog**: https://github.com/tenequm/pond/compare/v0.21.1...v0.22.0
+
 ## [0.21.1](https://github.com/tenequm/pond/compare/v0.21.0...v0.21.1) - 2026-11-23
 
 ### <!-- 4 -->🚜 Refactor
