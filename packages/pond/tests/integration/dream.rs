@@ -157,14 +157,27 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         std::thread::sleep(Duration::from_millis(10));
     }
     run(&["run", "failure"], false);
-    let status = sandboxed_pond(&temp)
+    let mut status_cmd = sandboxed_pond(&temp);
+    status_cmd
         .arg("--state-dir")
         .arg(&root)
         .arg("--config-file")
         .arg(&file)
-        .args(["status", "--format", "json"])
-        .output()
-        .unwrap();
+        .arg("status");
+    let status = status_cmd.output().unwrap();
+    assert!(status.status.success());
+    let text = String::from_utf8(status.stdout).unwrap();
+    let failure_log = state.join("dream-failure.log");
+    assert!(
+        text.lines().any(|line| {
+            line.contains("failure:")
+                && line.contains("FAILED: exit 13")
+                && line.contains("pond dream list")
+                && line.contains(failure_log.to_str().unwrap())
+        }),
+        "{text}"
+    );
+    let status = status_cmd.args(["--format", "json"]).output().unwrap();
     assert!(
         status.status.success(),
         "{}",
@@ -181,7 +194,7 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         failure["last_run"],
         run(&["list"], true)["dreams"][0]["last_run"]
     );
-    let log = fs::read_to_string(state.join("dream-failure.log")).unwrap();
+    let log = fs::read_to_string(failure_log).unwrap();
     assert_eq!(log.lines().filter(|l| l.starts_with("=== ")).count(), 2);
     for expected in [
         "key=failure",
@@ -240,6 +253,30 @@ fn malformed_entries_and_unstarted_claim_are_visible_per_dream() {
     } else {
         dir.join("state/pond")
     };
+    fs::write(
+        &file,
+        "[dreams.missing]\nschedule='* * * * *'\ncommand='absent-executable'",
+    )
+    .unwrap();
+    let tick = sandboxed_pond(&temp)
+        .arg("--config-file")
+        .arg(&file)
+        .args(["dream", "run"])
+        .output()
+        .unwrap();
+    assert!(!tick.status.success());
+    let error = String::from_utf8(tick.stderr).unwrap();
+    assert!(
+        error.lines().any(|line| {
+            line.contains("missing:")
+                && line.contains(dir.join("absent-executable").to_str().unwrap())
+                && line.contains("pond dream list")
+        }),
+        "{error}"
+    );
+    assert!(!error.contains("dream-missing.log"), "{error}");
+    assert!(!state.join("dream-missing.log").exists());
+    assert!(!state.join("dream-missing.json").exists());
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("dream-claimed.json"), r#"{"first_seen_at":"2020-01-01T00:00:00Z","last_dispatched_at":"2024-01-01T00:00:00Z","last_started_at":"2023-01-01T00:00:00Z","last_finished_at":"2023-01-01T00:01:00Z","outcome":"ok"}"#).unwrap();
     let jobs = r#"

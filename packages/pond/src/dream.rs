@@ -596,6 +596,13 @@ impl Run {
     }
 }
 
+fn failure_hint(log: Option<&Path>) -> String {
+    match log.filter(|path| path.is_file()) {
+        Some(path) => format!("see pond dream list and {}", path.display()),
+        None => "see pond dream list".into(),
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Activity {
@@ -639,6 +646,14 @@ impl Listing {
 
     pub(crate) fn status_line(&self) -> String {
         let mut line = self.summary();
+        if self.activity.is_none()
+            && let Some(record) = &self.last_run
+            && record.last_finished_at.is_some()
+            && matches!(&record.outcome, Some(outcome) if !matches!(outcome, Outcome::Ok))
+        {
+            line.push_str("; ");
+            line.push_str(&failure_hint(self.log.as_deref()));
+        }
         for problem in &self.problems {
             line.push_str(" - ");
             line.push_str(problem);
@@ -822,15 +837,8 @@ pub(crate) async fn dispatch(
             || (wanted.is_some() && claimed_at.is_none() && matches!(run, Run::StillRunning))
         {
             ok = false;
-            if validate_key(key).is_ok() {
-                eprintln!(
-                    "{key}: {}; see pond dream list and {}",
-                    run.summary(),
-                    dir.join(format!("dream-{key}.log")).display()
-                );
-            } else {
-                eprintln!("{key}: {}; see pond dream list", run.summary());
-            }
+            let log = (!matches!(run, Run::Error(_))).then(|| dir.join(format!("dream-{key}.log")));
+            eprintln!("{key}: {}; {}", run.summary(), failure_hint(log.as_deref()));
         }
         runs.insert(key, run);
     }
