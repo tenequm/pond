@@ -10,6 +10,7 @@ Commands:
     storage      Probe and switch storage destinations
     creds        Manage URL-scoped credential sets
     schedule     Manage the automatic sync schedule
+    dream        Run and inspect scheduled operator commands
     config       Inspect configuration
 
   Data flow

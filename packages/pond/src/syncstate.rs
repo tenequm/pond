@@ -238,7 +238,7 @@ fn write_sync_cursor_in(dir: &Path, store_key: &str, cursor: &SyncCursor) -> Res
 /// Temp + rename so a concurrent reader never sees a half-write. Every record
 /// in this dir is read by a sibling process (`pond status`, a restarted sync),
 /// so none of them may land in pieces.
-fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let bytes = serde_json::to_vec_pretty(value)
         .with_context(|| format!("serialize {}", path.display()))?;

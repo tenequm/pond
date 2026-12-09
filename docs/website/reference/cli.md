@@ -14,6 +14,7 @@ pond <command> --help   # full flags for any command
 - `pond storage check|use` - probe a destination; switch the active store
 - `pond creds add|list|delete` - manage URL-scoped credential sets
 - `pond schedule start|stop|status|logs` - manage the automatic sync schedule (launchd on macOS, systemd user timers or a fenced crontab block on Linux, Task Scheduler on Windows)
+- `pond dream list|run [KEY]` - [inspect or run scheduled operator commands](#scheduled-operator-commands)
 - `pond config show|path|schema` - inspect resolved configuration
 
 ## Data
@@ -32,6 +33,87 @@ pond <command> --help   # full flags for any command
 ### `pond status --format json`
 
 One machine-readable document for scripting. Top-level keys: `initialized` (whether the store has been set up), `pond_version` (the producing binary's version, so consumers can pin the format), `storage`, `corpus`, `indexes`, `embedding` (null-valued when semantic search is off), `source_agents` (count of distinct source agents in the store), `local` (this host's adapters + pending-sync counts, last sync, next scheduled run), `hosts`, and `schedule` (`{active, backend, every}`).
+
+## Scheduled operator commands
+
+Define one executable per dream in `config.toml`. The key uses 1-64 lowercase ASCII letters, digits, hyphens or underscores and starts with a letter or digit. The name defaults to the key. The description is optional.
+
+```toml
+[dreams.journal]
+name = "Work journal"
+description = "Update my work journal from recent sessions"
+schedule = "*/30 9-22 * * 1-5"
+command = "~/bin/dream-journal"
+```
+
+Use a five-field cron expression in local time. Supply a path to an executable that takes no arguments. A leading `~` expands to your home directory and relative paths resolve beside the config file. Put arguments or pipelines inside your own executable. On Windows use a native `.exe` or `.com`.
+
+```sh
+pond dream list                  # next local slot, last result, config errors
+pond dream run journal           # run this dream now and wait
+pond dream run                   # run all due dreams and wait
+pond dream list --format json
+pond dream run --format json
+```
+
+The first tick records when it saw each dream. Subsequent ticks start it once if any slots passed since its last start (or first sighting). Due commands run in parallel. A busy dream is skipped. Pond terminates runs after one hour, including their process group on Unix. A scheduled tick records a child's unsuccessful exit and continues. A manual run exits unsuccessfully if the command fails. Configuration, launch and state errors make the tick exit unsuccessfully after the other dreams finish.
+
+The command inherits the tick's environment plus `POND_DREAM` (key), `POND_STORAGE_PATH` (resolved storage URL) and `POND_CONFIG_FILE` (absolute config path). It reads EOF on stdin. Both output streams append to `dream-<key>.log`, with a UTC timestamp for each run. Logs live under `$XDG_STATE_HOME/pond` or `~/.local/state/pond` on Unix, and in `%LOCALAPPDATA%\pond\state` by default on Windows. Run `pond status` for the latest outcomes.
+
+### Schedule the tick
+
+Register the tick separately from the sync schedule. Replace the pond binary path in these examples with the absolute path from `command -v pond`. Set the same config and state locations you use interactively if they differ from the defaults.
+
+On macOS, save this as `~/Library/LaunchAgents/local.pond.dream.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.pond.dream</string>
+  <key>ProgramArguments</key>
+  <array><string>/opt/homebrew/bin/pond</string><string>dream</string><string>run</string></array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+```
+
+```sh
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.pond.dream.plist
+```
+
+On Linux, save the service as `~/.config/systemd/user/pond-dream.service`:
+
+```ini
+[Unit]
+Description=Run due pond dreams
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pond dream run
+TimeoutStartSec=infinity
+```
+
+Save the timer beside it as `pond-dream.timer`:
+
+```ini
+[Unit]
+Description=Check pond dreams every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now pond-dream.timer
+```
 
 ## Serve
 - `pond serve --transport http|stdio` - run the API (HTTP default)

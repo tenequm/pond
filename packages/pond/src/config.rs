@@ -277,6 +277,11 @@ pub const DEFAULT_CONFIG_TOML: &str = "\
 # compaction_fragment_cap = 64
 # cleanup_older_than = \"1d\"
 
+# Operator commands. Run the tick with `pond dream run`.
+# [dreams.journal]
+# schedule = \"*/30 9-22 * * 1-5\"
+# command = \"~/bin/dream-journal\"
+
 # Long-running process caps. Both accept either a plain byte count or a
 # humansize-style suffix (\"128 MiB\", \"1 GiB\"). Both are optional - leave
 # unset to let pond pick the backend-aware default:
@@ -348,6 +353,8 @@ pub struct Config {
     /// default; `pond sync` runs discovery into this map on first use.
     #[serde(default)]
     pub adapters: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dreams: BTreeMap<String, DreamConfig>,
     /// `[storage]`: the default destination URL (spec.md#storage-url-grammar).
     /// `None` = the platform-local data dir.
     #[serde(default)]
@@ -357,6 +364,18 @@ pub struct Config {
     /// (spec.md#creds-scope-match); the resolver lives in `pond::substrate`.
     #[serde(default)]
     pub creds: BTreeMap<String, CredsSet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DreamConfig {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    // Validate required values per dream so one broken job cannot stop a tick or sync.
+    #[serde(default)]
+    pub schedule: String,
+    #[serde(default)]
+    pub command: PathBuf,
 }
 
 /// `[storage]`: the single default destination. Typed so the legacy
@@ -1175,6 +1194,19 @@ mod tests {
         figment::Jail::expect_with(|_jail| {
             let config = Config::load("/nonexistent/pond-config-xyz.toml").unwrap();
             assert_eq!(config.embeddings, EmbeddingsConfig::default());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn dream_schedule_is_validated_only_by_dream_verbs() {
+        figment::Jail::expect_with(|jail| {
+            let body = "[dreams.work]\nschedule = 'invalid'\ncommand = '/absent'";
+            jail.create_file("config.toml", body)?;
+            let config = Config::load("config.toml").unwrap();
+            assert_eq!(config.dreams["work"].schedule, "invalid");
+            assert!(config.dreams["work"].name.is_none());
+            assert!(Config::load_str(&format!("{body}\nargs = []")).is_err());
             Ok(())
         });
     }

@@ -37,8 +37,7 @@ use pond::{
     },
 };
 
-// Bin-only subsystems: the interactive setup wizard and the OS-scheduler
-// integration. Neither has a library caller, so they stay out of `pond::`.
+mod dream;
 mod init;
 mod schedule;
 mod syncstate;
@@ -323,6 +322,7 @@ Commands:
     storage      Probe and switch storage destinations
     creds        Manage URL-scoped credential sets
     schedule     Manage the automatic sync schedule
+    dream        Run and inspect scheduled operator commands
     config       Inspect configuration
 
   Data flow
@@ -855,6 +855,15 @@ pi-coding-agent that is ~/.pi/agent and the files land in sessions/<slug>/.")]
     Schedule {
         #[command(subcommand)]
         command: schedule::ScheduleCmd,
+    },
+    /// Run and inspect scheduled operator commands.
+    #[command(after_long_help = "Examples:
+  pond dream list                  show schedules and recent outcomes
+  pond dream run                   start due dreams and wait for them
+  pond dream run journal           run journal now")]
+    Dream {
+        #[command(subcommand)]
+        command: dream::DreamCmd,
     },
     /// Probe and switch storage destinations.
     ///
@@ -1396,7 +1405,9 @@ async fn run() -> anyhow::Result<()> {
     if let Err(error) = try_raise_fd_limit(65_536) {
         tracing::debug!("RLIMIT_NOFILE bump skipped: {error}");
     }
-    raise_lance_mem_pool();
+    if !matches!(cli.command, Command::Dream { .. }) {
+        raise_lance_mem_pool();
+    }
     // Which commands take the cap is the policy, so it reads as one list beside
     // the sibling mem-pool lever rather than as a call inside each arm.
     if matches!(
@@ -2004,6 +2015,19 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Config { command } => {
             run_config_command(command, storage_path, config).await?;
+        }
+        Command::Dream { command } => {
+            let format = command.format();
+            match dream::dispatch(command, config_path(config), storage_path).await {
+                Ok(true) => {}
+                Ok(false) => bail!("one or more dreams failed; see the reported outcomes"),
+                Err(error) => {
+                    if matches!(format, OutputFormat::Json) {
+                        emit_json_error(&error)?;
+                    }
+                    return Err(error);
+                }
+            }
         }
         Command::Schedule { command } => schedule::run(command, config)?,
         Command::Completions { shell } => {
@@ -7076,7 +7100,7 @@ fn local_adapters_json(local: &LocalStatus) -> Vec<serde_json::Value> {
 /// is not permanently storeless: `open_store` creates the destination, so the
 /// first `pond status` after such a sync materializes it.
 fn status_json_empty(resolved: &ResolvedStorage, local: &LocalStatus) -> anyhow::Result<String> {
-    let doc = serde_json::json!({
+    let mut doc = serde_json::json!({
         "pond_version": VERSION.as_str(),
         "embeddings_enabled": pond::embed::embeddings_enabled(),
         "storage": {
@@ -7108,6 +7132,9 @@ fn status_json_empty(resolved: &ResolvedStorage, local: &LocalStatus) -> anyhow:
         },
         "initialized": false,
     });
+    if !local.dreams.is_empty() {
+        doc["local"]["dreams"] = serde_json::to_value(&local.dreams)?;
+    }
     serde_json::to_string_pretty(&doc).context("serialize status as JSON")
 }
 
@@ -7203,6 +7230,9 @@ fn status_json(
     });
     if !checks.findings.is_empty() {
         doc["maintenance"] = checks.findings.iter().map(finding_json).collect();
+    }
+    if !local.dreams.is_empty() {
+        doc["local"]["dreams"] = serde_json::to_value(&local.dreams)?;
     }
     serde_json::to_string_pretty(&doc).context("serialize status as JSON")
 }
@@ -7409,6 +7439,7 @@ struct LocalAdapterStatus {
 }
 
 struct LocalStatus {
+    dreams: std::collections::BTreeMap<String, String>,
     hostname: Option<String>,
     adapters: Vec<LocalAdapterStatus>,
     /// A malformed `[adapters]` section (e.g. a bad `path` array) empties
@@ -7534,6 +7565,7 @@ async fn local_status(
             })
     };
     LocalStatus {
+        dreams: dream::last_outcomes(loaded),
         hostname,
         adapters,
         adapters_error,
@@ -7550,6 +7582,9 @@ fn render_local_status(local: &LocalStatus, show_adapters_error: bool) -> anyhow
     use pond::output::{dim, green, paint, red};
 
     output("")?;
+    for (key, last) in &local.dreams {
+        output(&format!("{}     {key}: {last}", paint("dream", dim())))?;
+    }
     if let Some(hostname) = &local.hostname {
         output(&format!("{}      {hostname}", paint("host", dim())))?;
     }
@@ -8083,6 +8118,7 @@ mod tests {
             adapters_error: None,
             pending_known: false,
             last_sync: None,
+            dreams: Default::default(),
             schedule: crate::schedule::ScheduleSnapshot::default(),
             next_run_secs: None,
         };
