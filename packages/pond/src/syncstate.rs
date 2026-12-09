@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -54,8 +55,8 @@ pub(crate) fn state_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".pond-state"))
 }
 
-/// The directory where the scheduler log, sync lock, sync cursor, and last-sync
-/// record live.
+/// Holds sync locks, cursors, last-sync records, the scheduler log, and each
+/// dream's state record, locks and logs.
 ///
 /// On all platforms, `XDG_STATE_HOME/pond` when `XDG_STATE_HOME` is set - except
 /// on Windows, where the per-app `\pond` suffix is omitted because `state_root()`
@@ -237,14 +238,24 @@ fn write_sync_cursor_in(dir: &Path, store_key: &str, cursor: &SyncCursor) -> Res
 
 /// Temp + rename so a concurrent reader never sees a half-write. Every record
 /// in this dir is read by a sibling process (`pond status`, a restarted sync),
-/// so none of them may land in pieces.
-fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> Result<()> {
+/// so none of them may land in pieces. The data is synced before the rename
+/// because a dream record that is torn by power loss fails its dream's verbs.
+pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create temporary state for {}", path.display()))?;
     let bytes = serde_json::to_vec_pretty(value)
         .with_context(|| format!("serialize {}", path.display()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("failed to install {}", path.display()))?;
+    tmp.write_all(&bytes)
+        .with_context(|| format!("write {}", tmp.path().display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync {}", tmp.path().display()))?;
+    tmp.persist(path)
+        .with_context(|| format!("install {}", path.display()))?;
+    // The rename already installed the record; a directory sync failure cannot roll it back.
+    #[cfg(unix)]
+    let _ = File::open(dir).and_then(|directory| directory.sync_all());
     Ok(())
 }
 
@@ -367,11 +378,11 @@ mod tests {
         write_sync_cursor_in(dir.path(), "store-a", &cursor).unwrap();
         assert_eq!(read_sync_cursor_in(dir.path(), "store-a"), Some(cursor));
         assert!(read_sync_cursor_in(dir.path(), "store-b").is_none());
-        assert!(
-            !sync_cursor_path(dir.path(), "store-a")
-                .with_extension("json.tmp")
-                .exists()
-        );
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files, [sync_cursor_path(dir.path(), "store-a")]);
     }
 
     #[test]

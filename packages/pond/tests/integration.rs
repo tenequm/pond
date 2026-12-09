@@ -16,6 +16,8 @@ mod adapter;
 mod cli_stdout_contract;
 #[path = "integration/copy.rs"]
 mod copy;
+#[path = "integration/dream.rs"]
+mod dream;
 #[path = "integration/embed.rs"]
 mod embed;
 #[path = "integration/index_fold.rs"]

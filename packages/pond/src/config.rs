@@ -277,6 +277,11 @@ pub const DEFAULT_CONFIG_TOML: &str = "\
 # compaction_fragment_cap = 64
 # cleanup_older_than = \"1d\"
 
+# Operator commands. Run the tick with `pond dream run`.
+# [dreams.journal]
+# schedule = \"*/30 9-22 * * 1-5\"
+# command = \"~/bin/dream-journal\"
+
 # Long-running process caps. Both accept either a plain byte count or a
 # humansize-style suffix (\"128 MiB\", \"1 GiB\"). Both are optional - leave
 # unset to let pond pick the backend-aware default:
@@ -348,6 +353,10 @@ pub struct Config {
     /// default; `pond sync` runs discovery into this map on first use.
     #[serde(default)]
     pub adapters: BTreeMap<String, Value>,
+    /// `[dreams.<key>]` map, kept opaque so a malformed entry fails only that
+    /// dream's verbs, never config load or `pond sync` (spec.md Section 7.8, `pond dream`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dreams: BTreeMap<String, Value>,
     /// `[storage]`: the default destination URL (spec.md#storage-url-grammar).
     /// `None` = the platform-local data dir.
     #[serde(default)]
@@ -1175,6 +1184,21 @@ mod tests {
         figment::Jail::expect_with(|_jail| {
             let config = Config::load("/nonexistent/pond-config-xyz.toml").unwrap();
             assert_eq!(config.embeddings, EmbeddingsConfig::default());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn malformed_dream_entries_survive_config_load() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "config.toml",
+                "[dreams.work]\nschedule = 5\nargs = []\n[dreams.other]\ncommand = 'tool'",
+            )?;
+            let config = Config::load("config.toml").unwrap();
+            assert_eq!(config.dreams["work"]["schedule"], 5);
+            assert!(config.dreams["work"]["args"].is_array());
+            assert_eq!(config.dreams["other"]["command"], "tool");
             Ok(())
         });
     }

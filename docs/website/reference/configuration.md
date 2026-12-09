@@ -28,6 +28,8 @@ enabled = true
 path = ["~/.claude/projects", "~/work-claude/projects"]
 ```
 
+Use `[dreams.<key>]` to schedule a local executable. See [scheduled operator commands](/docs/reference/cli#scheduled-operator-commands) for the config, log paths and OS timer examples.
+
 ## Embeddings
 
 Search runs one arm per query: BM25 full-text (`fts`), or semantic (`vector`) over message embeddings. `fts` is the default and always available. Semantic search is opt-in and off unless you turn it on.

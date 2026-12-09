@@ -324,6 +324,19 @@ impl StorageUrl {
         &self.canonical
     }
 
+    /// Resolved address for a child pond process, including explicit credential and endpoint options.
+    pub fn connection_url(&self) -> Url {
+        let mut url = self.canonical.clone();
+        if !self.query_options.is_empty() || self.creds_pointer.is_some() {
+            let mut query = url.query_pairs_mut();
+            query.extend_pairs(&self.query_options);
+            if let Some(name) = &self.creds_pointer {
+                query.append_pair("creds", name);
+            }
+        }
+        url
+    }
+
     pub fn is_local(&self) -> bool {
         config::is_local(&self.canonical)
     }
@@ -6412,6 +6425,10 @@ mod tests {
             "s3+https://host/bucket/p?region=from-query&virtual_hosted_style_request=true",
         )
         .unwrap();
+        assert_eq!(
+            StorageUrl::parse(url.connection_url().as_str()).unwrap(),
+            url
+        );
         // Stripped before Lance sees the URL.
         assert_eq!(url.lance_url().as_str(), "s3://bucket/p");
         assert!(url.canonical().query().is_none());

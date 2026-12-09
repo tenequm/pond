@@ -37,8 +37,8 @@ use pond::{
     },
 };
 
-// Bin-only subsystems: the interactive setup wizard and the OS-scheduler
-// integration. Neither has a library caller, so they stay out of `pond::`.
+// The setup wizard, scheduler, dreams and their host state have no library callers.
+mod dream;
 mod init;
 mod schedule;
 mod syncstate;
@@ -323,6 +323,7 @@ Commands:
     storage      Probe and switch storage destinations
     creds        Manage URL-scoped credential sets
     schedule     Manage the automatic sync schedule
+    dream        Run and inspect scheduled operator commands
     config       Inspect configuration
 
   Data flow
@@ -462,9 +463,9 @@ struct StoreArgs {
     )]
     config: Option<PathBuf>,
     /// Directory holding pond's per-host state: the sync lock, sync cursor,
-    /// last-sync record, and scheduler log. Must be absolute. The argument form of
-    /// `XDG_STATE_HOME`; hidden because the scheduler bakes it into a task
-    /// rather than anyone typing it.
+    /// last-sync record, scheduler log, and dream records, locks and logs.
+    /// Must be absolute. The argument form of `XDG_STATE_HOME`; hidden because
+    /// it belongs in scheduler task actions, not interactive use.
     #[arg(long = "state-dir", global = true, hide = true, value_name = "PATH")]
     state_dir: Option<PathBuf>,
 }
@@ -855,6 +856,15 @@ pi-coding-agent that is ~/.pi/agent and the files land in sessions/<slug>/.")]
     Schedule {
         #[command(subcommand)]
         command: schedule::ScheduleCmd,
+    },
+    /// Run and inspect scheduled operator commands.
+    #[command(after_long_help = "Examples:
+  pond dream list                  show schedules and recent outcomes
+  pond dream run                   dispatch due dreams and return
+  pond dream run journal           run journal now and wait")]
+    Dream {
+        #[command(subcommand)]
+        command: dream::DreamCmd,
     },
     /// Probe and switch storage destinations.
     ///
@@ -1393,10 +1403,13 @@ async fn run() -> anyhow::Result<()> {
     let cli = Cli::from_arg_matches(&matches)
         .unwrap_or_else(|error| error.format(&mut Cli::command()).exit());
     init_tracing(cli.verbose.tracing_level_filter());
-    if let Err(error) = try_raise_fd_limit(65_536) {
-        tracing::debug!("RLIMIT_NOFILE bump skipped: {error}");
+    // Dream commands inherit this process's limits and environment; store tuning would leak into them.
+    if !matches!(cli.command, Command::Dream { .. }) {
+        if let Err(error) = try_raise_fd_limit(65_536) {
+            tracing::debug!("RLIMIT_NOFILE bump skipped: {error}");
+        }
+        raise_lance_mem_pool();
     }
-    raise_lance_mem_pool();
     // Which commands take the cap is the policy, so it reads as one list beside
     // the sibling mem-pool lever rather than as a call inside each arm.
     if matches!(
@@ -1437,7 +1450,8 @@ async fn run() -> anyhow::Result<()> {
             // bounded-scan error) still emits the one-document-on-stdout JSON
             // contract instead of empty stdout + an anyhow dump on stderr.
             let outcome: anyhow::Result<()> = async {
-            let loaded = Config::load(config_path(config))?;
+            let file = config_path(config);
+            let loaded = Config::load(&file)?;
             let (resolved, store) = open_store(storage_path, &loaded, false, false, OpenMode::ReadWrite).await?;
             let store_key = pond::substrate::store_key(resolved.lance_url());
             if !store.initialized().await? {
@@ -1446,7 +1460,7 @@ async fn run() -> anyhow::Result<()> {
                 // carry them, or a host whose sources are all absent loses the
                 // only surface that names them.
                 let local =
-                    local_status(&loaded, &store, &store_key, crate::schedule::status_snapshot()).await;
+                    local_status(&loaded, &file, &store, &store_key, crate::schedule::status_snapshot()).await;
                 let has_adapters = match loaded.resolve_adapters(None) {
                     Ok(resolved) => !resolved.is_empty(),
                     // A config that will not resolve is not "no adapters":
@@ -1555,6 +1569,7 @@ async fn run() -> anyhow::Result<()> {
                 // both the rendered line and the next-run estimate.
                 let local = local_status(
                     &loaded,
+                    &file,
                     &store,
                     &store_key,
                     crate::schedule::status_snapshot(),
@@ -2004,6 +2019,19 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Config { command } => {
             run_config_command(command, storage_path, config).await?;
+        }
+        Command::Dream { command } => {
+            let format = command.format();
+            match dream::dispatch(command, config_path(config), storage_path).await {
+                Ok(true) => {}
+                Ok(false) => bail!("one or more dreams did not complete"),
+                Err(error) => {
+                    if matches!(format, OutputFormat::Json) {
+                        emit_json_error(&error)?;
+                    }
+                    return Err(error);
+                }
+            }
         }
         Command::Schedule { command } => schedule::run(command, config)?,
         Command::Completions { shell } => {
@@ -2614,10 +2642,7 @@ async fn run_config_command(
             output("")?;
 
             let mut table = new_table();
-            table.set_header(
-                ["setting", "value", "source"]
-                    .map(|h| Cell::new(h).add_attributes(vec![Attribute::Dim, Attribute::Bold])),
-            );
+            table.set_header(["setting", "value", "source"].map(header_cell));
             let value = serde_json::to_value(&loaded).context("serialize config for display")?;
             let mut rows = Vec::new();
             flatten_config(String::new(), &value, &mut rows);
@@ -5321,7 +5346,8 @@ async fn run_sync_dry_run(
 
 /// The `--format json` error document, keeping the one-document-on-stdout
 /// contract on every exit path for `sync` (storage resolve, creds, lock,
-/// dry-run) and `status` (store open / bounded-scan failure).
+/// dry-run), `status` (store open / bounded-scan failure), and `dream`
+/// (config load, unknown key).
 fn emit_json_error(error: &anyhow::Error) -> anyhow::Result<()> {
     output(&serde_json::to_string_pretty(&serde_json::json!({
         "outcome": "error",
@@ -7045,10 +7071,10 @@ fn index_status_label(status: &IndexStatus, fold_threshold: u64) -> &'static str
     }
 }
 
-/// The per-adapter rows, shared by the initialized and never-synced documents
-/// so a host whose every source is missing reports them the same either way.
-fn local_adapters_json(local: &LocalStatus) -> Vec<serde_json::Value> {
-    local
+/// The `local` object, shared by the initialized and never-synced documents so
+/// a host reports its adapters and dreams the same way either way.
+fn local_status_json(local: &LocalStatus) -> anyhow::Result<serde_json::Value> {
+    let adapters: Vec<_> = local
         .adapters
         .iter()
         .map(|adapter| {
@@ -7065,7 +7091,21 @@ fn local_adapters_json(local: &LocalStatus) -> Vec<serde_json::Value> {
                 "reason": adapter.reason,
             })
         })
-        .collect()
+        .collect();
+    Ok(serde_json::json!({
+        "host": local.hostname,
+        "adapters": adapters,
+        "adapters_error": local.adapters_error,
+        "dreams": serde_json::to_value(&local.dreams).context("serialize dream listings")?,
+        "pending_known": local.pending_known,
+        "last_sync": local
+            .last_sync
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .context("serialize last-sync record")?,
+        "next_scheduled_run_secs": local.next_run_secs,
+    }))
 }
 
 /// `pond status --format json` for a configured-but-never-synced store: no
@@ -7083,19 +7123,7 @@ fn status_json_empty(resolved: &ResolvedStorage, local: &LocalStatus) -> anyhow:
             "url": resolved.display(),
             "binding": resolved.binding.describe(),
         },
-        "local": {
-            "host": local.hostname,
-            "adapters": local_adapters_json(local),
-            "adapters_error": local.adapters_error,
-            "pending_known": local.pending_known,
-            "last_sync": local
-                .last_sync
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .context("serialize last-sync record")?,
-            "next_scheduled_run_secs": local.next_run_secs,
-        },
+        "local": local_status_json(local)?,
         // Explicit null so a consumer keying on `.hosts` sees the field exists
         // and `initialized: false` explains its absence.
         "hosts": serde_json::Value::Null,
@@ -7144,7 +7172,6 @@ fn status_json(
             "backlog": e.backlog,
         })
     });
-    let local_adapters = local_adapters_json(local);
     let hosts_doc = hosts.map(|hosts| {
         hosts
             .iter()
@@ -7179,19 +7206,7 @@ fn status_json(
         "indexes": indexes,
         "embedding": embedding_doc,
         "source_agents": checks.adapter_count,
-        "local": {
-            "host": local.hostname,
-            "adapters": local_adapters,
-            "adapters_error": local.adapters_error,
-            "pending_known": local.pending_known,
-            "last_sync": local
-                .last_sync
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .context("serialize last-sync record")?,
-            "next_scheduled_run_secs": local.next_run_secs,
-        },
+        "local": local_status_json(local)?,
         "hosts": hosts_doc,
         "schedule": {
             "active": local.schedule.active,
@@ -7409,6 +7424,7 @@ struct LocalAdapterStatus {
 }
 
 struct LocalStatus {
+    dreams: std::collections::BTreeMap<String, dream::Listing>,
     hostname: Option<String>,
     adapters: Vec<LocalAdapterStatus>,
     /// A malformed `[adapters]` section (e.g. a bad `path` array) empties
@@ -7430,11 +7446,13 @@ struct LocalStatus {
 }
 
 /// This host's relationship to the store: local sources, pending-sync counts,
-/// the last sync's outcome, and the next scheduled run. Local reads only -
-/// source tail-peeks, the cached rowmap chain, and the last-sync record; a
-/// host that never synced gets "unknown" rather than a remote scan.
+/// the last sync's outcome, each configured dream's last outcome, and the next
+/// scheduled run. Local reads only - source tail-peeks, the cached rowmap chain,
+/// the last-sync record, and per-dream state records; a host that never synced
+/// gets "unknown" rather than a remote scan.
 async fn local_status(
     loaded: &Config,
+    file: &Path,
     store: &Store,
     store_key: &str,
     schedule: crate::schedule::ScheduleSnapshot,
@@ -7534,6 +7552,7 @@ async fn local_status(
             })
     };
     LocalStatus {
+        dreams: dream::listings(loaded, file, &syncstate::pond_state_dir()),
         hostname,
         adapters,
         adapters_error,
@@ -7550,6 +7569,13 @@ fn render_local_status(local: &LocalStatus, show_adapters_error: bool) -> anyhow
     use pond::output::{dim, green, paint, red};
 
     output("")?;
+    for (key, listing) in &local.dreams {
+        output(&format!(
+            "{}     {key}: {}",
+            paint("dream", dim()),
+            listing.status_line()
+        ))?;
+    }
     if let Some(hostname) = &local.hostname {
         output(&format!("{}      {hostname}", paint("host", dim())))?;
     }
@@ -7846,6 +7872,10 @@ fn render_indexes_line(health: &IndexHealth) -> String {
     format!("{label}   {body}")
 }
 
+fn header_cell(label: &str) -> Cell {
+    Cell::new(label).add_attributes(vec![Attribute::Dim, Attribute::Bold])
+}
+
 /// House style for `pond status` tables: borderless, dynamic-width, no inner
 /// rules. Centralized so future tabular commands match without copy-paste.
 fn new_table() -> Table {
@@ -8083,12 +8113,14 @@ mod tests {
             adapters_error: None,
             pending_known: false,
             last_sync: None,
+            dreams: Default::default(),
             schedule: crate::schedule::ScheduleSnapshot::default(),
             next_run_secs: None,
         };
         let doc: serde_json::Value =
             serde_json::from_str(&status_json_empty(&resolved, &local).unwrap()).unwrap();
         assert_eq!(doc["embeddings_enabled"], serde_json::json!(false));
+        assert_eq!(doc["local"]["dreams"], serde_json::json!({}));
     }
 
     /// The process flag is uninitialized in unit tests, i.e. disabled - so an
@@ -8867,8 +8899,15 @@ mod tests {
             let sub = root
                 .find_subcommand_mut(&name)
                 .expect("visible subcommand exists");
-            expect_test::expect_file![format!("snapshots/help_{name}.txt")]
-                .assert_eq(&sub.render_long_help().to_string());
+            let mut help = sub.render_long_help().to_string();
+            if name == "dream" {
+                for verb in ["run", "list"] {
+                    let child = sub.find_subcommand_mut(verb).expect("dream verb exists");
+                    help.push('\n');
+                    help.push_str(&child.render_help().to_string());
+                }
+            }
+            expect_test::expect_file![format!("snapshots/help_{name}.txt")].assert_eq(&help);
         }
     }
 
