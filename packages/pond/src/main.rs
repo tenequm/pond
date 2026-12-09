@@ -37,6 +37,7 @@ use pond::{
     },
 };
 
+// The setup wizard, scheduler, dreams and their host state have no library callers.
 mod dream;
 mod init;
 mod schedule;
@@ -1402,10 +1403,11 @@ async fn run() -> anyhow::Result<()> {
     let cli = Cli::from_arg_matches(&matches)
         .unwrap_or_else(|error| error.format(&mut Cli::command()).exit());
     init_tracing(cli.verbose.tracing_level_filter());
-    if let Err(error) = try_raise_fd_limit(65_536) {
-        tracing::debug!("RLIMIT_NOFILE bump skipped: {error}");
-    }
+    // Dream commands inherit this process's limits and environment; store tuning would leak into them.
     if !matches!(cli.command, Command::Dream { .. }) {
+        if let Err(error) = try_raise_fd_limit(65_536) {
+            tracing::debug!("RLIMIT_NOFILE bump skipped: {error}");
+        }
         raise_lance_mem_pool();
     }
     // Which commands take the cap is the policy, so it reads as one list beside

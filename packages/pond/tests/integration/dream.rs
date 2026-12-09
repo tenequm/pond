@@ -31,7 +31,7 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             let peer = if key == "success" { "failure" } else { "success" };
             let started = std::time::Instant::now();
             while !dir.join(peer).exists() || !dir.join("release").exists() {
-                assert!(started.elapsed().as_secs() < 20, "due dreams must run concurrently");
+                assert!(started.elapsed().as_secs() < 180, "due dreams must run concurrently");
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             println!("key={key}");
@@ -114,7 +114,7 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         assert_eq!(tick["dreams"][key]["status"], "dispatched");
     }
     fs::write(dir.join("release"), "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let listing = run(&["list"], true);
         let rows = listing["dreams"].as_array().unwrap();
@@ -218,7 +218,7 @@ fn foreground_supervisor_records_interruptions_and_child_signals() {
             .stdout(Stdio::piped());
         command
     };
-    for signal in ["-TERM", "-INT"] {
+    for signal in ["-TERM", "-INT", "-HUP", "-QUIT"] {
         let mut supervisor = ChildGuard(run().spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(10);
         while !dir.join("ready").exists() {

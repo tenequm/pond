@@ -18,6 +18,9 @@ use tokio::process::Command;
 use crate::{OutputFormat, StorageUrl, new_table, output, resolve_storage_location, syncstate};
 
 const RUN_LIMIT: Duration = Duration::from_secs(3600);
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(2);
+const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum DreamCmd {
@@ -109,6 +112,7 @@ enum Outcome {
     TimedOut,
     Interrupted,
     FailedToStart(String),
+    SupervisionFailed(String),
 }
 
 impl std::fmt::Display for Outcome {
@@ -120,6 +124,7 @@ impl std::fmt::Display for Outcome {
             Self::Signal(signal) => write!(f, "signal {signal}"),
             Self::Interrupted => f.write_str("interrupted"),
             Self::TimedOut => f.write_str("timed out"),
+            Self::SupervisionFailed(error) => write!(f, "supervision failed: {error}"),
             Self::FailedToStart(error) => write!(f, "failed to start: {error}"),
         }
     }
@@ -214,11 +219,14 @@ fn lock_file(dir: &Path, key: &str, suffix: &str) -> Result<File> {
         .with_context(|| format!("cannot open {}", path.display()))
 }
 
+const LOCK_HINT: &str =
+    "dreams require file locks; use a writable local filesystem for XDG_STATE_HOME or --state-dir";
+
 fn try_lock(file: File) -> Result<Option<Lock>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(Lock(file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(error)) => Err(error).context("cannot take dream lock"),
+        Err(fs::TryLockError::Error(error)) => Err(error).context(LOCK_HINT),
     }
 }
 
@@ -238,7 +246,7 @@ fn due(cron: &Cron, state: Option<&Record>, now: DateTime<Local>) -> Result<bool
 
 #[cfg(unix)]
 fn signal_group(pid: i32, signal: i32) -> std::io::Result<()> {
-    // SAFETY: pid is a positive child group ID; only signal 0 probes it after reaping.
+    // SAFETY: pid is the positive ID of the process group created for this command.
     #[expect(unsafe_code, reason = "std cannot signal a Unix process group")]
     if unsafe { libc::kill(-pid, signal) } == 0 {
         Ok(())
@@ -249,11 +257,13 @@ fn signal_group(pid: i32, signal: i32) -> std::io::Result<()> {
 
 fn interruption() -> Result<impl Future<Output = ()>> {
     #[cfg(unix)]
-    let (mut stop, mut interrupt) = {
+    let (mut stop, mut interrupt, mut hangup, mut quit) = {
         use tokio::signal::unix::{SignalKind, signal};
         (
             signal(SignalKind::terminate())?,
             signal(SignalKind::interrupt())?,
+            signal(SignalKind::hangup())?,
+            signal(SignalKind::quit())?,
         )
     };
     #[cfg(windows)]
@@ -262,6 +272,9 @@ fn interruption() -> Result<impl Future<Output = ()>> {
         tokio::signal::windows::ctrl_c()?,
     );
     Ok(async move {
+        #[cfg(unix)]
+        tokio::select! { _ = stop.recv() => (), _ = interrupt.recv() => (), _ = hangup.recv() => (), _ = quit.recv() => () }
+        #[cfg(windows)]
         tokio::select! { _ = stop.recv() => (), _ = interrupt.recv() => () }
     })
 }
@@ -271,46 +284,53 @@ async fn wait_for_child(
     limit: Duration,
     interrupted: impl Future<Output = ()>,
 ) -> Result<Outcome> {
+    #[cfg(unix)]
+    let pid = i32::try_from(child.id().context("missing dream process group")?)?;
     let outcome = tokio::select! {
         biased;
-        _ = interrupted => Outcome::Interrupted,
+        _ = interrupted => Ok(Outcome::Interrupted),
         result = tokio::time::timeout(limit, child.wait()) => match result {
-            Ok(status) => {
-                let status = status.context("waiting for dream process")?;
-                if status.success() {
-                    return Ok(Outcome::Ok);
-                }
+            Ok(Ok(status)) if status.success() => Ok(Outcome::Ok),
+            Ok(Ok(status)) => {
                 #[cfg(unix)]
-                if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-                    return Ok(Outcome::Signal(signal));
+                use std::os::unix::process::ExitStatusExt;
+                match status.code() {
+                    Some(code) => Ok(Outcome::ExitCode(code)),
+                    #[cfg(unix)]
+                    None => status.signal().map(Outcome::Signal).context("missing dream exit signal"),
+                    #[cfg(windows)]
+                    None => Err(anyhow::anyhow!("missing dream exit code")),
                 }
-                return Ok(Outcome::ExitCode(status.code().context("missing dream exit code")?));
             }
-            Err(_) => Outcome::TimedOut,
+            Ok(Err(error)) => Err(error).context("waiting for dream process"),
+            Err(_) => Ok(Outcome::TimedOut),
         }
     };
     #[cfg(unix)]
     {
-        let pid = i32::try_from(child.id().context("missing dream process group")?)?;
         let terminated = signal_group(pid, libc::SIGTERM);
-        // Keep the leader unreaped through the grace period: descendants may ignore TERM.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let killed = signal_group(pid, libc::SIGKILL);
-        child.wait().await.context("reaping dream")?;
-        // Darwin can return EPERM for a group containing only the zombie leader.
-        if let Err(error) = terminated.and(killed)
-            && !signal_group(pid, 0).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+        if !terminated
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
         {
-            return Err(error).context("terminating dream process group");
+            tokio::time::sleep(TERM_GRACE).await;
+            let killed = signal_group(pid, libc::SIGKILL);
+            child.wait().await.context("reaping dream")?;
+            // Darwin can return EPERM for a group containing only the zombie leader.
+            if let Err(error) = terminated.and(killed)
+                && !signal_group(pid, 0).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+            {
+                return Err(error).context("terminating dream process group");
+            }
         }
     }
     #[cfg(windows)]
-    {
+    if child.id().is_some() {
         let killed = child.start_kill();
         child.wait().await.context("reaping dream")?;
         killed.context("terminating dream")?;
     }
-    Ok(outcome)
+    outcome
 }
 
 struct Tick<'a> {
@@ -382,9 +402,10 @@ impl Tick<'_> {
         job: &DreamConfig,
         claim: Option<DateTime<Utc>>,
     ) -> Result<Run> {
-        // A dispatched supervisor can arrive before its dispatcher's short reservation ends.
+        // A supervisor can arrive while the tick still holds the run lock for spawn rollback.
+        // Waiting on admission lets it cross that handoff without queueing behind a live run.
         let admission = lock_file(self.dir, key, "dispatch.lock")?;
-        admission.lock()?;
+        admission.lock().context(LOCK_HINT)?;
         let admission = Lock(admission);
         let Some(_run) = try_lock(lock_file(self.dir, key, "lock")?)? else {
             return Ok(Run::StillRunning);
@@ -413,7 +434,9 @@ impl Tick<'_> {
         syncstate::write_json_atomic(self.dir, &path, &record)?;
         let started = Instant::now();
         let outcome = match self.spawn(key, job, now) {
-            Ok(child) => wait_for_child(child, RUN_LIMIT, interrupted).await?,
+            Ok(child) => wait_for_child(child, RUN_LIMIT, interrupted)
+                .await
+                .unwrap_or_else(|error| Outcome::SupervisionFailed(format!("{error:#}"))),
             Err(error) => Outcome::FailedToStart(format!("{error:#}")),
         };
         record.last_finished_at = Some(Utc::now());
@@ -425,6 +448,16 @@ impl Tick<'_> {
 
     fn log(&self, key: &str) -> Result<File> {
         let path = self.dir.join(format!("dream-{key}.log"));
+        match fs::metadata(&path) {
+            Ok(meta) if meta.len() > LOG_LIMIT => {
+                fs::rename(&path, path.with_extension("log.1"))
+                    .with_context(|| format!("rotate {}", path.display()))?;
+            }
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("inspect {}", path.display()));
+            }
+            _ => {}
+        }
         let mut options = File::options();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -450,6 +483,10 @@ impl Tick<'_> {
         let stderr = log.try_clone()?;
         let mut command = Command::new(&path);
         command
+            .env(
+                "XDG_STATE_HOME",
+                std::path::absolute(syncstate::state_root())?,
+            )
             .env("POND_DREAM", key)
             .env("POND_CONFIG_FILE", self.config)
             .env("POND_STORAGE_PATH", self.storage)
@@ -459,6 +496,11 @@ impl Tick<'_> {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         command
             .spawn()
             .with_context(|| format!("check that {} can execute", path.display()))
@@ -734,13 +776,54 @@ mod tests {
         drop(duplicate);
     }
 
+    #[test]
+    fn oversized_log_replaces_one_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tick = Tick {
+            dir: tmp.path(),
+            config: tmp.path(),
+            storage: "local",
+        };
+        let backup = tmp.path().join("dream-x.log.1");
+        fs::write(&backup, "previous").unwrap();
+        tick.log("x").unwrap().set_len(LOG_LIMIT + 1).unwrap();
+        assert_eq!(tick.log("x").unwrap().metadata().unwrap().len(), 0);
+        assert_eq!(fs::metadata(backup).unwrap().len(), LOG_LIMIT + 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_exit_cleans_up_background_children() {
+        use tokio::io::AsyncReadExt;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; sleep 120 & exit 13"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        assert!(matches!(
+            wait_for_child(child, RUN_LIMIT, std::future::pending())
+                .await
+                .unwrap(),
+            Outcome::ExitCode(13)
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), pipe.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_the_process_group_and_reaps_the_child() {
         use tokio::io::AsyncReadExt;
         // A surviving grandchild would keep the pipe open after the shell was reaped.
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "trap '' TERM; sleep 30 & echo ready; wait"])
+            .args(["-c", "trap '' TERM; sleep 120 & echo ready; wait"])
             .process_group(0)
             .stdout(Stdio::piped())
             .spawn()
@@ -756,7 +839,7 @@ mod tests {
             Outcome::TimedOut
         ));
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), pipe.read(&mut ready))
+            tokio::time::timeout(Duration::from_secs(30), pipe.read(&mut ready))
                 .await
                 .unwrap()
                 .unwrap(),
