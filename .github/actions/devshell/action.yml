@@ -166,6 +166,21 @@ runs:
         # spawns itself while keeping KACHE_CONFIG. Inert in the jobs that never
         # set RUSTC_WRAPPER.
         mkdir -p /ci-cache/cargo /ci-cache/target /ci-cache/proto /ci-cache/npm /ci-cache/uv
+
+        # target/ is the only uncapped cache: cargo never collects stale hashed
+        # artifacts, so debug/ alone reached 138-175G and filled the PVC four
+        # times since July. Past the threshold it goes whole and the job builds
+        # cold. Safe only because pond-ci runs maxRunners: 1, so no other pod is
+        # building into it. Pods only: on a hosted runner /ci-cache is a plain
+        # directory on the root disk, which this must not judge.
+        if [ "$(df --output=target /ci-cache | tail -1)" = /ci-cache ]; then
+          used=$(df --output=pcent /ci-cache | tail -1 | tr -dc 0-9)
+          if [ "$used" -ge 80 ]; then
+            echo "::warning::/ci-cache is ${used}% full; clearing /ci-cache/target, this build is cold" >&2
+            find /ci-cache/target -mindepth 1 -delete
+            df -h /ci-cache
+          fi
+        fi
         {
           echo "CARGO_HOME=/ci-cache/cargo"
           echo "CARGO_TARGET_DIR=/ci-cache/target"
