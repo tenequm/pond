@@ -20,8 +20,8 @@ use tempfile::TempDir;
 
 const FIXTURE_ROOT: &str = "tests/fixtures/adapter/hermes";
 
-// 6 sessions in the default `state.db` + 1 in `profiles/coder/state.db`.
-const FIXTURE_SESSIONS: usize = 7;
+// 7 sessions in the default `state.db` + 1 in `profiles/coder/state.db`.
+const FIXTURE_SESSIONS: usize = 8;
 
 async fn ingest(root: &Path) -> anyhow::Result<(Store, TempDir)> {
     let store_dir = TempDir::new()?;
@@ -65,8 +65,8 @@ async fn full_fixture_ingest_counts_and_is_searchable() -> anyhow::Result<()> {
         }
     }
     assert_eq!(
-        main, 5,
-        "5 plain-hermes sessions (incl. branch + compaction)"
+        main, 6,
+        "6 plain-hermes sessions (incl. branch, compaction and gateway reset)"
     );
     assert_eq!(subagent, 1, "the delegate spawn is hermes/subagent");
     assert_eq!(cron, 1, "the source='cron' session is hermes/cron");
@@ -84,8 +84,9 @@ async fn full_fixture_ingest_counts_and_is_searchable() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lineage: `parent_session_id` is carried verbatim and the `relation` tag in
-/// `options.hermes` distinguishes the three hermes edge kinds.
+/// Lineage: the `relation` tag in `options.hermes` distinguishes the hermes edge
+/// kinds; lineage edges carry `parent_session_id` verbatim, while a gateway reset
+/// is tagged but carries no canonical parent.
 #[tokio::test(flavor = "multi_thread")]
 async fn lineage_relations_and_parents_are_preserved() -> anyhow::Result<()> {
     let (store, _guard) = ingest(Path::new(FIXTURE_ROOT)).await?;
@@ -119,6 +120,23 @@ async fn lineage_relations_and_parents_are_preserved() -> anyhow::Result<()> {
     );
     assert_eq!(relation(&sub).as_deref(), Some("spawn"));
     assert_eq!(sub.session.source_agent, "hermes/subagent");
+
+    // A gateway reset starts the chat over in a fresh context: a main-scope
+    // session that default search covers, with no canonical parent (a rotation
+    // is not lineage, spec.md 4.5), so resuming its predecessor does not pull
+    // it in.
+    let reset = store.get_session("sess-reset").await?.expect("reset");
+    assert_eq!(reset.session.parent_session_id, None);
+    assert_eq!(
+        reset.session.options["hermes"]["parent_session_id"],
+        "sess-comp"
+    );
+    assert_eq!(relation(&reset).as_deref(), Some("reset_successor"));
+    assert_eq!(reset.session.source_agent, "hermes");
+    assert!(
+        store.child_sessions("sess-comp").await?.is_empty(),
+        "the reset predecessor has no child sessions",
+    );
     Ok(())
 }
 
