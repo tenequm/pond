@@ -195,6 +195,10 @@ fn state_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("dream-{key}.json"))
 }
 
+fn log_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("dream-{key}.log"))
+}
+
 fn read_record(dir: &Path, key: &str) -> Result<Option<Record>> {
     validate_key(key)?;
     let path = state_path(dir, key);
@@ -246,8 +250,7 @@ fn try_lock(file: File) -> Result<Option<Lock>> {
     }
 }
 
-fn due(cron: &Cron, state: Option<&Record>, now: DateTime<Local>) -> Result<bool> {
-    let Some(state) = state else { return Ok(false) };
+fn due(cron: &Cron, state: &Record, now: DateTime<Local>) -> Result<bool> {
     let since = state.schedule_since().with_timezone(&Local);
     Ok(cron
         .find_next_occurrence(&since, false)
@@ -392,19 +395,17 @@ impl Tick<'_> {
         let cron = schedule(&job.schedule)?;
         executable(job, self.config)?;
         let now = Utc::now();
-        let mut state = read_record(self.dir, key)?;
         let path = state_path(self.dir, key);
-        if let Some(record) = &mut state
-            && record.schedule_since() > now
-        {
+        let Some(mut record) = read_record(self.dir, key)? else {
+            syncstate::write_json_atomic(self.dir, &path, &Record::new(now))?;
+            return Ok(Run::NotDue);
+        };
+        if record.schedule_since() > now {
             // Persist the new baseline once so later ticks advance without changing the claim token or run history.
             record.clock_reset_at = Some(now);
-            syncstate::write_json_atomic(self.dir, &path, record)?;
+            syncstate::write_json_atomic(self.dir, &path, &record)?;
         }
-        if !due(&cron, state.as_ref(), now.with_timezone(&Local))? {
-            if state.is_none() {
-                syncstate::write_json_atomic(self.dir, &path, &Record::new(now))?;
-            }
+        if !due(&cron, &record, now.with_timezone(&Local))? {
             return Ok(Run::NotDue);
         }
         let log = self.log(key)?;
@@ -431,7 +432,6 @@ impl Tick<'_> {
                 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
             );
         }
-        let record = state.context("missing scheduling baseline")?;
         self.claim_and_spawn(&path, record, now, supervisor)
     }
 
@@ -453,7 +453,11 @@ impl Tick<'_> {
         if let Err(error) = supervisor.spawn() {
             record.last_dispatched_at = previous_claim;
             record.clock_reset_at = previous_reset;
-            syncstate::write_json_atomic(self.dir, path, &record)?;
+            syncstate::write_json_atomic(self.dir, path, &record).with_context(|| {
+                format!(
+                    "starting dream supervisor failed ({error}), then restoring its claim failed"
+                )
+            })?;
             return Err(error).context("starting dream supervisor");
         }
         Ok(Run::Dispatched)
@@ -471,11 +475,12 @@ impl Tick<'_> {
         let Some(_run) = try_lock(lock_file(self.dir, key, "lock")?)? else {
             return Ok(Run::StillRunning);
         };
-        drop(admission);
-        let mut record = read_record(self.dir, key)?.unwrap_or_else(|| Record::new(Utc::now()));
+        let record = read_record(self.dir, key)?.unwrap_or_else(|| Record::new(Utc::now()));
         if claim.is_some() && claim != record.last_dispatched_at {
             return Ok(Run::NotDue);
         }
+        // Hold admission through the claim check so a stale supervisor cannot turn away the current claim's supervisor.
+        drop(admission);
         #[cfg(unix)]
         let interrupted = interruption()?;
         #[cfg(windows)]
@@ -486,12 +491,10 @@ impl Tick<'_> {
             futures::future::Either::Right(interruption()?)
         };
         let now = Utc::now();
-        record.clock_reset_at = None;
-        record.last_dispatched_at = None;
-        record.last_started_at = Some(now);
-        record.last_finished_at = None;
-        record.outcome = None;
-        record.duration_ms = None;
+        let mut record = Record {
+            last_started_at: Some(now),
+            ..Record::new(record.first_seen_at)
+        };
         let path = state_path(self.dir, key);
         syncstate::write_json_atomic(self.dir, &path, &record)?;
         let started = Instant::now();
@@ -509,7 +512,7 @@ impl Tick<'_> {
     }
 
     fn log(&self, key: &str) -> Result<File> {
-        let path = self.dir.join(format!("dream-{key}.log"));
+        let path = log_path(self.dir, key);
         match fs::metadata(&path) {
             Ok(meta) if meta.len() > LOG_LIMIT => {
                 fs::rename(&path, path.with_extension("log.1"))
@@ -724,7 +727,7 @@ pub(crate) fn listings(config: &Config, file: &Path, dir: &Path) -> BTreeMap<Str
                 Err(error) => row.problems.push(format!("{error:#}")),
             }
             if validate_key(key).is_ok() {
-                row.log = Some(dir.join(format!("dream-{key}.log")));
+                row.log = Some(log_path(dir, key));
                 match inspect_state(dir, key) {
                     Ok((record, activity)) => {
                         row.last_run = record;
@@ -837,7 +840,7 @@ pub(crate) async fn dispatch(
             || (wanted.is_some() && claimed_at.is_none() && matches!(run, Run::StillRunning))
         {
             ok = false;
-            let log = (!matches!(run, Run::Error(_))).then(|| dir.join(format!("dream-{key}.log")));
+            let log = (!matches!(run, Run::Error(_))).then(|| log_path(&dir, key));
             eprintln!("{key}: {}; {}", run.summary(), failure_hint(log.as_deref()));
         }
         runs.insert(key, run);
@@ -871,23 +874,22 @@ mod tests {
             .single()
             .unwrap();
         let cron = schedule("*/15 * * * *").unwrap();
-        assert!(!due(&cron, None, now).unwrap());
         let mut state = Record::new(now.to_utc());
-        assert!(!due(&cron, Some(&state), now).unwrap());
-        assert!(!due(&cron, Some(&state), now + chrono::Duration::minutes(14)).unwrap());
-        assert!(due(&cron, Some(&state), now + chrono::Duration::minutes(15)).unwrap());
+        assert!(!due(&cron, &state, now).unwrap());
+        assert!(!due(&cron, &state, now + chrono::Duration::minutes(14)).unwrap());
+        assert!(due(&cron, &state, now + chrono::Duration::minutes(15)).unwrap());
         let late = now + chrono::Duration::minutes(59);
-        assert!(due(&cron, Some(&state), late).unwrap());
+        assert!(due(&cron, &state, late).unwrap());
         // A second tick sees the reservation even before the supervisor writes its start.
         state.last_dispatched_at = Some(late.to_utc());
-        assert!(!due(&cron, Some(&state), late).unwrap());
+        assert!(!due(&cron, &state, late).unwrap());
         state.last_dispatched_at = None;
         state.last_started_at = Some(late.to_utc());
-        assert!(!due(&cron, Some(&state), late).unwrap());
+        assert!(!due(&cron, &state, late).unwrap());
         let next_hour = now + chrono::Duration::hours(1);
-        assert!(due(&cron, Some(&state), next_hour).unwrap());
+        assert!(due(&cron, &state, next_hour).unwrap());
         state.last_finished_at = Some(next_hour.to_utc());
-        assert!(!due(&cron, Some(&state), next_hour).unwrap());
+        assert!(!due(&cron, &state, next_hour).unwrap());
     }
 
     #[tokio::test]
@@ -957,7 +959,7 @@ mod tests {
         assert!(
             due(
                 &schedule(&job.schedule).unwrap(),
-                Some(&record),
+                &record,
                 Local::now() + chrono::Duration::minutes(1)
             )
             .unwrap()

@@ -463,9 +463,9 @@ struct StoreArgs {
     )]
     config: Option<PathBuf>,
     /// Directory holding pond's per-host state: the sync lock, sync cursor,
-    /// last-sync record, scheduler log, and dream records, locks and logs. Must be absolute. The argument form of
-    /// `XDG_STATE_HOME`; hidden because the scheduler bakes it into a task
-    /// rather than anyone typing it.
+    /// last-sync record, scheduler log, and dream records, locks and logs.
+    /// Must be absolute. The argument form of `XDG_STATE_HOME`; hidden because
+    /// it belongs in scheduler task actions, not interactive use.
     #[arg(long = "state-dir", global = true, hide = true, value_name = "PATH")]
     state_dir: Option<PathBuf>,
 }
@@ -2024,7 +2024,7 @@ async fn run() -> anyhow::Result<()> {
             let format = command.format();
             match dream::dispatch(command, config_path(config), storage_path).await {
                 Ok(true) => {}
-                Ok(false) => bail!("one or more dreams did not complete; see pond dream list"),
+                Ok(false) => bail!("one or more dreams did not complete"),
                 Err(error) => {
                     if matches!(format, OutputFormat::Json) {
                         emit_json_error(&error)?;

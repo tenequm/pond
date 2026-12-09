@@ -353,6 +353,8 @@ pub struct Config {
     /// default; `pond sync` runs discovery into this map on first use.
     #[serde(default)]
     pub adapters: BTreeMap<String, Value>,
+    /// `[dreams.<key>]` map, kept opaque so a malformed entry fails only that
+    /// dream's verbs, never config load or `pond sync` (spec.md Section 7.8, `pond dream`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dreams: BTreeMap<String, Value>,
     /// `[storage]`: the default destination URL (spec.md#storage-url-grammar).

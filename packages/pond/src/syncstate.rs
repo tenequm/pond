@@ -250,14 +250,11 @@ pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T
     tmp.as_file()
         .sync_all()
         .with_context(|| format!("sync {}", tmp.path().display()))?;
-    #[cfg(unix)]
-    let directory =
-        File::open(dir).with_context(|| format!("open state directory {}", dir.display()))?;
     tmp.persist(path)
         .with_context(|| format!("install {}", path.display()))?;
-    #[cfg(unix)]
     // The rename already installed the record; a directory sync failure cannot roll it back.
-    let _ = directory.sync_all();
+    #[cfg(unix)]
+    let _ = File::open(dir).and_then(|directory| directory.sync_all());
     Ok(())
 }
 

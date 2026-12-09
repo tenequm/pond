@@ -58,11 +58,10 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         .join("");
     fs::write(&file, &jobs).unwrap();
     let root = dir.join("pinned");
-    let state = root.clone();
     let state = if cfg!(windows) {
-        state
+        root.clone()
     } else {
-        state.join("pond")
+        root.join("pond")
     };
     let storage = "s3+https://unused.invalid/bucket/test?creds=work";
     let run = |args: &[&str], ok: bool| -> Value {
@@ -165,7 +164,11 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         .arg(&file)
         .arg("status");
     let status = status_cmd.output().unwrap();
-    assert!(status.status.success());
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
     let text = String::from_utf8(status.stdout).unwrap();
     let failure_log = state.join("dream-failure.log");
     assert!(
