@@ -26,7 +26,8 @@ use super::{
     RestoreFidelity, RestoredFile, SkipOracle, by_timestamp_then_id, compact_json, config_path,
     empty_options,
     extract::{
-        Extracted, Source, extract_compact_repr, extract_raw_record, extract_self_str, extract_str,
+        Extracted, Source, extract_compact_repr, extract_raw_record, extract_self_str,
+        extract_self_str_range, extract_str, extract_str_range,
     },
     extracted_text,
     jsonl::{
@@ -911,13 +912,15 @@ fn message_events(
             // when it is a genuine human prompt; harness-injected wrappers and
             // `isMeta` rows are scaffolding.
             let provenance = user_text_provenance(row, text);
-            parts.push(text_part(
+            push_user_text_parts(
+                &mut parts,
                 session_id,
                 uuid,
-                0,
-                extract_self_str(content),
+                text,
                 provenance,
-            ));
+                extract_self_str(content),
+                |range| extract_self_str_range(content, range),
+            );
             Message::User {
                 id: uuid.to_owned(),
                 session_id: session_id.to_owned(),
@@ -948,9 +951,28 @@ fn message_events(
             // Classify the whole user message once: v1 claude-code never mixes
             // provenance within a single message (spec.md#model-part-provenance).
             let provenance = user_array_provenance(row, items);
-            parts.extend(items.iter().enumerate().map(|(ordinal, item)| {
-                user_part(session_id, uuid, ordinal, item, state, provenance)
-            }));
+            for item in items {
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|_| item.get("type").and_then(Value::as_str) == Some("text"));
+                if let Some(text) = text {
+                    push_user_text_parts(
+                        &mut parts,
+                        session_id,
+                        uuid,
+                        text,
+                        provenance,
+                        extract_str(item, "text"),
+                        |range| extract_str_range(item, "text", range),
+                    );
+                } else {
+                    let ordinal = parts.len();
+                    parts.push(user_part(
+                        session_id, uuid, ordinal, item, state, provenance,
+                    ));
+                }
+            }
             Message::User {
                 id: uuid.to_owned(),
                 session_id: session_id.to_owned(),
@@ -1006,6 +1028,80 @@ fn message_events(
     events.push(IngestEvent::Message(message));
     events.extend(parts.into_iter().map(IngestEvent::Part));
     Ok(events)
+}
+
+const SYSTEM_REMINDER_OPEN: &str = "<system-reminder>";
+const SYSTEM_REMINDER_CLOSE: &str = "</system-reminder>";
+
+/// Splits `text` at `<system-reminder>…</system-reminder>` spans. Returns
+/// `(byte range, is_reminder)` segments that cover the whole string in order,
+/// or an empty list when the text carries no complete span. An unclosed open
+/// tag is not a span.
+fn split_system_reminders(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut segments = Vec::new();
+    let mut cursor = 0;
+    while let Some(open) = text[cursor..].find(SYSTEM_REMINDER_OPEN) {
+        let start = cursor + open;
+        let body = start + SYSTEM_REMINDER_OPEN.len();
+        let Some(close) = text[body..].find(SYSTEM_REMINDER_CLOSE) else {
+            break;
+        };
+        let end = body + close + SYSTEM_REMINDER_CLOSE.len();
+        if start > cursor {
+            segments.push((cursor..start, false));
+        }
+        segments.push((start..end, true));
+        cursor = end;
+    }
+    if segments.is_empty() {
+        return segments;
+    }
+    if cursor < text.len() {
+        segments.push((cursor..text.len(), false));
+    }
+    segments
+}
+
+/// Appends the Text part(s) for one user text. A conversational text that
+/// embeds `<system-reminder>` spans is split at the exact byte boundaries so
+/// the spans become Injected parts and stay out of `search_text`; the parts
+/// concatenate back to the original string. Everything else is one part.
+fn push_user_text_parts(
+    parts: &mut Vec<Part>,
+    session_id: &str,
+    message_id: &str,
+    text: &str,
+    provenance: Provenance,
+    whole: Option<Extracted<String>>,
+    range_of: impl Fn(std::ops::Range<usize>) -> Option<Extracted<String>>,
+) {
+    let segments = if provenance == Provenance::Conversational {
+        split_system_reminders(text)
+    } else {
+        Vec::new()
+    };
+    if segments.is_empty() {
+        let ordinal = parts.len();
+        parts.push(text_part(
+            session_id, message_id, ordinal, whole, provenance,
+        ));
+        return;
+    }
+    for (range, is_reminder) in segments {
+        let ordinal = parts.len();
+        let provenance = if is_reminder {
+            Provenance::Injected
+        } else {
+            Provenance::Conversational
+        };
+        parts.push(text_part(
+            session_id,
+            message_id,
+            ordinal,
+            range_of(range),
+            provenance,
+        ));
+    }
 }
 
 fn text_part(
@@ -1128,6 +1224,18 @@ fn assistant_part(session_id: &str, message_id: &str, ordinal: usize, value: &Va
             Some(extract_compact_repr(value)),
             Provenance::Injected,
         ),
+        // Opaque blocks (the advisor's encrypted result, redacted thinking, any
+        // unknown block carrying `encrypted_content`) are ciphertext: neither a
+        // person nor a model can read them, so they are runtime output in a
+        // conversational slot, not conversation. They keep their lossless text
+        // form for restore but stay out of `search_text`.
+        Some("advisor_tool_result" | "redacted_thinking") => text_part(
+            session_id,
+            message_id,
+            ordinal,
+            Some(extract_compact_repr(value)),
+            Provenance::Injected,
+        ),
         // Same rationale as `user_part`'s fallback: lossless encoding of
         // an unrecognised structured shape, not synthesised data.
         _ => text_part(
@@ -1135,8 +1243,23 @@ fn assistant_part(session_id: &str, message_id: &str, ordinal: usize, value: &Va
             message_id,
             ordinal,
             Some(extract_compact_repr(value)),
-            Provenance::Conversational,
+            if has_encrypted_content(value) {
+                Provenance::Injected
+            } else {
+                Provenance::Conversational
+            },
         ),
+    }
+}
+
+/// True when the block carries an `encrypted_content` key at any depth.
+fn has_encrypted_content(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.contains_key("encrypted_content") || map.values().any(has_encrypted_content)
+        }
+        Value::Array(items) => items.iter().any(has_encrypted_content),
+        _ => false,
     }
 }
 
@@ -3067,5 +3190,140 @@ mod tests {
             "journal row must NOT merge even when it carries the parent sessionId",
         );
         Ok(())
+    }
+
+    fn search_text_of(parts: &[Part]) -> String {
+        parts
+            .iter()
+            .filter(|part| part.provenance == Provenance::Conversational)
+            .filter_map(|part| match &part.kind {
+                PartKind::Text { text: Some(text) } => Some(text.as_ref().as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn all_text_of(parts: &[Part]) -> String {
+        parts
+            .iter()
+            .filter_map(|part| match &part.kind {
+                PartKind::Text { text: Some(text) } => Some(text.as_ref().as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opaque_assistant_blocks_stay_out_of_search_text() {
+        let advisor = json!({
+            "type": "advisor_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {"type": "advisor_result", "encrypted_content": "QUJDREVGRw=="}
+        });
+        let redacted = json!({"type": "redacted_thinking", "data": "Zm9v"});
+        let unknown_opaque =
+            json!({"type": "future_block", "payload": {"encrypted_content": "eHl6"}});
+        let unknown_plain = json!({"type": "future_block", "note": "readable"});
+        let text = json!({"type": "text", "text": "the answer"});
+        let parts: Vec<Part> = [advisor, redacted, unknown_opaque, unknown_plain, text]
+            .iter()
+            .enumerate()
+            .map(|(ordinal, value)| assistant_part("s", "m", ordinal, value))
+            .collect();
+        let provenance: Vec<Provenance> = parts.iter().map(|part| part.provenance).collect();
+        assert_eq!(
+            provenance,
+            vec![
+                Provenance::Injected,
+                Provenance::Injected,
+                Provenance::Injected,
+                Provenance::Conversational,
+                Provenance::Conversational,
+            ],
+        );
+        let searchable = search_text_of(&parts);
+        assert!(!searchable.contains("QUJDREVGRw"));
+        assert!(searchable.contains("readable"));
+        assert!(searchable.contains("the answer"));
+        assert!(
+            all_text_of(&parts).contains("QUJDREVGRw"),
+            "the opaque block stays in the record for restore",
+        );
+    }
+
+    #[test]
+    fn system_reminder_spans_split_out_of_user_text() {
+        let text = "before <system-reminder>hidden note</system-reminder> after";
+        let mut parts = Vec::new();
+        push_user_text_parts(
+            &mut parts,
+            "s",
+            "m",
+            text,
+            Provenance::Conversational,
+            extract_self_str(&Value::String(text.to_owned())),
+            |range| extract_self_str_range(&Value::String(text.to_owned()), range),
+        );
+        assert_eq!(parts.len(), 3);
+        assert_eq!(
+            parts.iter().map(|part| part.provenance).collect::<Vec<_>>(),
+            vec![
+                Provenance::Conversational,
+                Provenance::Injected,
+                Provenance::Conversational,
+            ],
+        );
+        assert_eq!(
+            all_text_of(&parts),
+            text,
+            "parts reconcatenate byte-identically"
+        );
+        let searchable = search_text_of(&parts);
+        assert!(!searchable.contains("hidden note"));
+        assert!(searchable.contains("before") && searchable.contains("after"));
+        assert_eq!(
+            parts.iter().map(|part| part.ordinal).collect::<Vec<_>>(),
+            vec![part_ordinal(0), part_ordinal(1), part_ordinal(2)],
+        );
+    }
+
+    #[test]
+    fn user_text_without_complete_reminder_span_is_one_part() {
+        for text in [
+            "plain prompt",
+            "unclosed <system-reminder>never closed",
+            "stray </system-reminder> close only",
+        ] {
+            let mut parts = Vec::new();
+            push_user_text_parts(
+                &mut parts,
+                "s",
+                "m",
+                text,
+                Provenance::Conversational,
+                extract_self_str(&Value::String(text.to_owned())),
+                |range| extract_self_str_range(&Value::String(text.to_owned()), range),
+            );
+            assert_eq!(parts.len(), 1, "{text}");
+            assert_eq!(parts[0].provenance, Provenance::Conversational);
+            assert_eq!(all_text_of(&parts), text);
+        }
+    }
+
+    #[test]
+    fn injected_user_text_is_not_split() {
+        let text = "<task-notification>x <system-reminder>y</system-reminder></task-notification>";
+        let mut parts = Vec::new();
+        push_user_text_parts(
+            &mut parts,
+            "s",
+            "m",
+            text,
+            Provenance::Injected,
+            extract_self_str(&Value::String(text.to_owned())),
+            |range| extract_self_str_range(&Value::String(text.to_owned()), range),
+        );
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].provenance, Provenance::Injected);
     }
 }

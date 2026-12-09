@@ -300,6 +300,21 @@ pub fn extract_self_str(source: &dyn Source) -> Option<Extracted<String>> {
     })
 }
 
+/// Extract a byte span of a source that is itself a string (the `Source` is
+/// the string, not an object holding it). Total: `None` when the source is not
+/// a string or the range is not on char boundaries. Lets an adapter split one
+/// string into several parts without synthesising any text.
+pub fn extract_self_str_range(
+    source: &dyn Source,
+    range: std::ops::Range<usize>,
+) -> Option<Extracted<String>> {
+    source.as_str()?.get(range).map(|s| {
+        let mut owned = s.to_owned();
+        bound_str(&mut owned);
+        wrap(owned)
+    })
+}
+
 /// Lossless compact-string encoding of the whole source. Always succeeds
 /// (returns an `Extracted<String>`, not an `Option`) because every
 /// `Source` knows how to serialize itself. Used for "preserve the row
