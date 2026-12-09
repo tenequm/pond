@@ -80,7 +80,7 @@ use crate::{
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYield, AdapterYieldStream, DiscoverFuture, Env,
-    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_id,
+    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_source_order,
     extract::{Extracted, extract_compact_repr, extract_raw_record, extract_str, json_or_string},
     extracted_text, is_session_fresh, jsonl_bytes, part_id, part_ordinal, raw_record,
     source_options,
@@ -1145,7 +1145,7 @@ fn serialize_session(
     messages.sort_by(|left, right| {
         message_source_id(left)
             .cmp(&message_source_id(right))
-            .then_with(|| by_timestamp_then_id(left, right))
+            .then_with(|| by_timestamp_then_source_order(left, right))
     });
     for message in messages {
         let row = raw_record(message.message.options()).unwrap_or_else(|| reconstruct_row(message));

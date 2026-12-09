@@ -49,13 +49,13 @@ use crate::{
 
 use super::{
     Adapter, AdapterError, AdapterFactory, AdapterYield, AdapterYieldStream, DiscoverFuture, Env,
-    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_id, compact_json,
-    config_path, empty_options,
+    RestoreFidelity, RestoredFile, SkipOracle, SkipReason, by_timestamp_then_source_order,
+    compact_json, config_path, empty_options,
     extract::{
         Extracted, Source, bound_value, extract_compact_repr, extract_self_str, extract_str,
     },
     extracted_text,
-    jsonl::{RECORD_CAP, peek_last_line},
+    jsonl::{RECORD_CAP, peek_last_line, source_line},
     jsonl_bytes, part_id, part_ordinal, raw_record, source_options,
 };
 
@@ -1005,10 +1005,10 @@ fn serialize_session(
         messages.sort_by(|left, right| {
             source_line(left.message.options())
                 .cmp(&source_line(right.message.options()))
-                .then_with(|| by_timestamp_then_id(left, right))
+                .then_with(|| by_timestamp_then_source_order(left, right))
         });
     } else {
-        messages.sort_by(by_timestamp_then_id);
+        messages.sort_by(by_timestamp_then_source_order);
     }
 
     let mut records = Vec::with_capacity(messages.len());
@@ -1114,22 +1114,13 @@ fn audit_part(part: &Part) -> Value {
             "type": "tool_result",
             "tool_use_id": extracted_text(call_id),
             "is_error": is_failure,
-            "content": result,
+            "content": super::claude_code::tool_result_content(result),
         }),
         other => json!({
             "type": "text",
             "text": compact_json(&serde_json::to_value(other).unwrap_or(Value::Null)),
         }),
     }
-}
-
-/// Read the stored source line for a message (`options.source.line`), used to
-/// replay `audit.jsonl` rows in their original order on native restore.
-fn source_line(options: &ProviderOptions) -> Option<u64> {
-    options
-        .get("source")
-        .and_then(|source| source.get("line"))
-        .and_then(Value::as_u64)
 }
 
 #[cfg(test)]

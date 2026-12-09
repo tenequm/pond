@@ -39,6 +39,39 @@ async fn native_restore_round_trips_parents_and_subagents_through_reingest() -> 
     conformance().assert_round_trip().await
 }
 
+/// Real Code Mode captures, one headless and one interactive with a subagent
+/// (fixture README, "Code Mode").
+const CODE_MODE_FIXTURES: &str = "tests/fixtures/adapter/claude_code/code-mode-projects";
+
+fn code_mode_conformance() -> Conformance<'static> {
+    Conformance {
+        factory: &ClaudeCodeFactory,
+        fixture_root: Path::new(CODE_MODE_FIXTURES),
+        // The headless session, the interactive session, and its one subagent.
+        expected_sessions: 3,
+        resync_rereads: &[],
+        round_trip: RoundTrip::Reingest { downgraded: &[] },
+        config: path_config,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_mode_capture_ingest_counts_and_is_searchable() -> anyhow::Result<()> {
+    code_mode_conformance()
+        .assert_ingest_counts_and_searchable()
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_mode_capture_second_sync_skips_every_unchanged_session() -> anyhow::Result<()> {
+    code_mode_conformance().assert_resync_is_noop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn code_mode_capture_native_restore_round_trips_through_reingest() -> anyhow::Result<()> {
+    code_mode_conformance().assert_round_trip().await
+}
+
 /// Real native-Windows capture; see the fixture-gate test below.
 const WINDOWS_FIXTURES: &str = "tests/fixtures/adapter/claude_code/windows-projects";
 
