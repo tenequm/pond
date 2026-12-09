@@ -133,6 +133,8 @@ impl std::fmt::Display for Outcome {
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     first_seen_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock_reset_at: Option<DateTime<Utc>>,
     last_dispatched_at: Option<DateTime<Utc>>,
     last_started_at: Option<DateTime<Utc>>,
     last_finished_at: Option<DateTime<Utc>>,
@@ -144,12 +146,22 @@ impl Record {
     fn new(now: DateTime<Utc>) -> Self {
         Self {
             first_seen_at: now,
+            clock_reset_at: None,
             last_dispatched_at: None,
             last_started_at: None,
             last_finished_at: None,
             outcome: None,
             duration_ms: None,
         }
+    }
+
+    fn schedule_since(&self) -> DateTime<Utc> {
+        self.clock_reset_at
+            .or(self
+                .last_dispatched_at
+                .max(self.last_started_at)
+                .max(self.last_finished_at))
+            .unwrap_or(self.first_seen_at)
     }
 
     fn summary(&self) -> String {
@@ -222,6 +234,12 @@ fn lock_file(dir: &Path, key: &str, suffix: &str) -> Result<File> {
 const LOCK_HINT: &str =
     "dreams require file locks; use a writable local filesystem for XDG_STATE_HOME or --state-dir";
 
+fn admission_lock(dir: &Path, key: &str) -> Result<Lock> {
+    let file = lock_file(dir, key, "dispatch.lock")?;
+    file.lock().context(LOCK_HINT)?;
+    Ok(Lock(file))
+}
+
 fn try_lock(file: File) -> Result<Option<Lock>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(Lock(file))),
@@ -232,12 +250,7 @@ fn try_lock(file: File) -> Result<Option<Lock>> {
 
 fn due(cron: &Cron, state: Option<&Record>, now: DateTime<Local>) -> Result<bool> {
     let Some(state) = state else { return Ok(false) };
-    let since = state
-        .last_dispatched_at
-        .max(state.last_started_at)
-        .max(state.last_finished_at)
-        .unwrap_or(state.first_seen_at)
-        .with_timezone(&Local);
+    let since = state.schedule_since().with_timezone(&Local);
     Ok(cron
         .find_next_occurrence(&since, false)
         .context("check schedule for a reachable fire time")?
@@ -343,24 +356,26 @@ struct Tick<'a> {
 
 impl Tick<'_> {
     fn dispatch_one(&self, key: &str, job: &DreamConfig) -> Result<Run> {
-        let Some(_admission) = try_lock(lock_file(self.dir, key, "dispatch.lock")?)? else {
-            return Ok(Run::StillRunning);
-        };
+        let _admission = admission_lock(self.dir, key)?;
         let Some(_run) = try_lock(lock_file(self.dir, key, "lock")?)? else {
             return Ok(Run::StillRunning);
         };
+        let cron = schedule(&job.schedule)?;
+        executable(job, self.config)?;
         let now = Utc::now();
-        let state = read_record(self.dir, key)?;
+        let mut state = read_record(self.dir, key)?;
         let path = state_path(self.dir, key);
-        if !due(
-            &schedule(&job.schedule)?,
-            state.as_ref(),
-            now.with_timezone(&Local),
-        )? {
+        if let Some(record) = &mut state
+            && record.schedule_since() > now
+        {
+            // Persist the new baseline once so later ticks advance without changing the claim token or run history.
+            record.clock_reset_at = Some(now);
+            syncstate::write_json_atomic(self.dir, &path, record)?;
+        }
+        if !due(&cron, state.as_ref(), now.with_timezone(&Local))? {
             if state.is_none() {
                 syncstate::write_json_atomic(self.dir, &path, &Record::new(now))?;
             }
-            executable(job, self.config)?;
             return Ok(Run::NotDue);
         }
         let log = self.log(key)?;
@@ -386,13 +401,29 @@ impl Tick<'_> {
                 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
             );
         }
-        let mut record = state.context("missing scheduling baseline")?;
+        let record = state.context("missing scheduling baseline")?;
+        self.claim_and_spawn(&path, record, now, supervisor)
+    }
+
+    fn claim_and_spawn(
+        &self,
+        path: &Path,
+        mut record: Record,
+        now: DateTime<Utc>,
+        mut supervisor: std::process::Command,
+    ) -> Result<Run> {
         let previous_claim = record.last_dispatched_at.replace(now);
-        syncstate::write_json_atomic(self.dir, &path, &record)?;
+        // Keep any clock correction effective until the supervisor replaces the old run history.
+        let previous_reset = record.clock_reset_at;
+        if previous_reset.is_some() {
+            record.clock_reset_at = Some(now);
+        }
+        syncstate::write_json_atomic(self.dir, path, &record)?;
         // The OS adopts the detached supervisor when this one-shot dispatcher exits.
         if let Err(error) = supervisor.spawn() {
             record.last_dispatched_at = previous_claim;
-            syncstate::write_json_atomic(self.dir, &path, &record)?;
+            record.clock_reset_at = previous_reset;
+            syncstate::write_json_atomic(self.dir, path, &record)?;
             return Err(error).context("starting dream supervisor");
         }
         Ok(Run::Dispatched)
@@ -406,9 +437,7 @@ impl Tick<'_> {
     ) -> Result<Run> {
         // A supervisor can arrive while the tick still holds the run lock for spawn rollback.
         // Waiting on admission lets it cross that handoff without queueing behind a live run.
-        let admission = lock_file(self.dir, key, "dispatch.lock")?;
-        admission.lock().context(LOCK_HINT)?;
-        let admission = Lock(admission);
+        let admission = admission_lock(self.dir, key)?;
         let Some(_run) = try_lock(lock_file(self.dir, key, "lock")?)? else {
             return Ok(Run::StillRunning);
         };
@@ -427,6 +456,7 @@ impl Tick<'_> {
             futures::future::Either::Right(interruption()?)
         };
         let now = Utc::now();
+        record.clock_reset_at = None;
         record.last_dispatched_at = None;
         record.last_started_at = Some(now);
         record.last_finished_at = None;
@@ -709,6 +739,80 @@ mod tests {
         assert!(due(&cron, Some(&state), next_hour).unwrap());
         state.last_finished_at = Some(next_hour.to_utc());
         assert!(!due(&cron, Some(&state), next_hour).unwrap());
+    }
+
+    #[tokio::test]
+    async fn stale_supervisor_and_failed_spawn_preserve_the_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let tick = Tick {
+            dir,
+            config: dir,
+            storage: "local",
+        };
+        let path = state_path(dir, "test");
+        let job = DreamConfig {
+            schedule: "* * * * *".into(),
+            command: "missing".into(),
+            name: None,
+            description: None,
+        };
+        let now = Utc::now();
+        let mut record = Record::new(now);
+        let previous = now - chrono::Duration::minutes(2);
+        record.last_dispatched_at = Some(previous);
+        syncstate::write_json_atomic(dir, &path, &record).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            tick.run_one("test", &job, Some(now)).await.unwrap(),
+            Run::NotDue
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(
+            tick.claim_and_spawn(
+                &path,
+                record,
+                now,
+                std::process::Command::new(dir.join("missing-supervisor"))
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn backwards_clock_rebases_once_and_preserves_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let tick = Tick {
+            dir,
+            config: dir,
+            storage: "local",
+        };
+        let job = DreamConfig {
+            schedule: "* * * * *".into(),
+            command: std::env::current_exe().unwrap(),
+            name: None,
+            description: None,
+        };
+        let future = Utc::now() + chrono::Duration::days(30);
+        let mut record = Record::new(future);
+        record.last_finished_at = Some(future);
+        syncstate::write_json_atomic(dir, &state_path(dir, "test"), &record).unwrap();
+        assert!(matches!(
+            tick.dispatch_one("test", &job).unwrap(),
+            Run::NotDue
+        ));
+        let record = read_record(dir, "test").unwrap().unwrap();
+        assert_eq!(record.last_finished_at, Some(future));
+        assert!(
+            due(
+                &schedule(&job.schedule).unwrap(),
+                Some(&record),
+                Local::now() + chrono::Duration::minutes(1)
+            )
+            .unwrap()
+        );
     }
 
     #[test]
