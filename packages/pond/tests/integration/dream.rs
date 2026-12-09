@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 
 use crate::support::sandboxed_pond;
@@ -71,18 +71,23 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         root.join("pond")
     };
     let storage = "s3+https://unused.invalid/bucket/test?creds=work";
-    let run = |args: &[&str], ok: bool| -> Value {
-        let out = sandboxed_pond(&temp)
-            .arg("--state-dir")
+    let dream = || {
+        let mut cmd = sandboxed_pond(&temp);
+        cmd.arg("--state-dir")
             .arg(&root)
             .arg("--config-file")
             .arg(&file)
             .arg("--storage-path")
             .arg(storage)
             .arg("dream")
+            .env("TZ", "America/New_York")
+            .env("DREAM_FIXTURE", "inherited");
+        cmd
+    };
+    let run = |args: &[&str], ok: bool| -> Value {
+        let out = dream()
             .args(args)
             .args(["--format", "json"])
-            .env("DREAM_FIXTURE", "inherited")
             .output()
             .unwrap();
         assert_eq!(
@@ -100,12 +105,13 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     assert_eq!(rows.len(), 2);
     for key in ["success", "failure"] {
         assert_eq!(rows[key]["key"], key);
+        assert!(rows[key]["next_slot"].as_str().unwrap().ends_with('Z'));
     }
     assert!(!state.exists());
     let first = run(&["run"], true);
     let baseline = run(&["list"], true);
     for key in ["success", "failure"] {
-        assert_eq!(first["dreams"][key]["status"], "not_due");
+        assert_eq!(first["dreams"][key], json!({"status":"not_due"}));
         assert_eq!(baseline["dreams"][key].get("last_run"), Some(&Value::Null));
         let p = state.join(format!("dream-{key}.json"));
         let mut record: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
@@ -152,8 +158,11 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     }
     let busy = run(&["run"], true);
     for key in ["success", "failure"] {
-        assert_eq!(busy["dreams"][key]["status"], "still_running");
+        assert_eq!(busy["dreams"][key], json!({"status":"still_running"}));
     }
+    let busy_text = dream().arg("run").output().unwrap();
+    assert!(busy_text.status.success());
+    assert!(busy_text.stdout.is_empty() && busy_text.stderr.is_empty());
     let running = run(&["list"], true);
     let row = &running["dreams"]["failure"];
     assert_eq!(row["activity"], "running");
@@ -168,8 +177,11 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             .values()
             .all(|row| row["last_run"]["last_finished_at"].is_string())
         {
-            assert_eq!(rows["failure"]["last_run"]["outcome"]["exit_code"], 13);
-            assert_eq!(rows["success"]["last_run"]["outcome"], "ok");
+            assert_eq!(
+                rows["failure"]["last_run"]["outcome"],
+                json!({"kind":"exit_code","code":13})
+            );
+            assert_eq!(rows["success"]["last_run"]["outcome"], json!({"kind":"ok"}));
             break;
         }
         assert!(
@@ -184,9 +196,14 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     let detail = &finished["detail"];
     assert!(detail["last_started_at"].is_string());
     assert!(detail["last_finished_at"].is_string());
-    assert_eq!(detail["outcome"]["exit_code"], 13);
-    assert!(detail["duration_ms"].is_u64());
+    assert_eq!(detail["outcome"], json!({"kind":"exit_code","code":13}));
+    assert!(detail["duration_secs"].is_f64());
     assert_eq!(detail.as_object().unwrap().len(), 4);
+    let record: Value =
+        serde_json::from_slice(&fs::read(state.join("dream-failure.json")).unwrap()).unwrap();
+    assert_eq!(record["outcome"], detail["outcome"]);
+    assert_eq!(record["duration_secs"], detail["duration_secs"]);
+    assert!(record.get("duration_ms").is_none());
     let mut status_cmd = sandboxed_pond(&temp);
     status_cmd
         .arg("--state-dir")
@@ -228,7 +245,7 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         failure["last_run"],
         run(&["list"], true)["dreams"]["failure"]["last_run"]
     );
-    let log = fs::read_to_string(failure_log).unwrap();
+    let log = fs::read_to_string(&failure_log).unwrap();
     assert_eq!(log.lines().filter(|l| l.starts_with("=== ")).count(), 2);
     for expected in [
         "key=failure",
@@ -243,6 +260,16 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             "{expected}"
         );
     }
+    let failed = dream().args(["run", "failure"]).output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    let stderr = String::from_utf8(failed.stderr).unwrap();
+    assert_eq!(stderr.matches("failure:").count(), 1, "{stderr}");
+    assert!(stderr.lines().any(|line| line.starts_with("failure:")
+        && line.contains("FAILED: exit 13")
+        && line.contains("pond dream list")
+        && line.contains(failure_log.to_str().unwrap())));
+    assert!(stderr.contains("one or more dreams did not complete"));
     fs::write(
         &file,
         format!(
@@ -260,7 +287,10 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         2
     );
     let tick = run(&["run"], false);
-    assert_eq!(tick["dreams"]["broken"]["status"], "error");
+    assert_eq!(
+        tick["dreams"]["broken"],
+        json!({"status": "error", "detail": {"error": "set schedule to a five-field cron expression"}})
+    );
     assert!(tick["dreams"]["success"].is_object());
     assert_eq!(
         run(&["run", "broken"], false)["dreams"]["broken"]["status"],
@@ -271,10 +301,10 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         "[dreams.broken]\nschedule = '* * * * *'\ncommand = 'missing'",
     )
     .unwrap();
-    assert!(
-        run(&["run", "broken"], false)["dreams"]["broken"]["detail"]["outcome"]["failed_to_start"]
-            .is_string()
-    );
+    let run_result = run(&["run", "broken"], false);
+    let outcome = &run_result["dreams"]["broken"]["detail"]["outcome"];
+    assert_eq!(outcome["kind"], "failed_to_start");
+    assert!(outcome["error"].is_string());
     assert!(
         run(&["run", "unknown"], false)["error"]
             .as_str()
@@ -293,18 +323,34 @@ fn malformed_entries_and_unstarted_claim_are_visible_per_dream() {
     } else {
         dir.join("state/pond")
     };
+    let text_tick = || {
+        sandboxed_pond(&temp)
+            .arg("--config-file")
+            .arg(&file)
+            .args(["dream", "run"])
+            .output()
+            .unwrap()
+    };
+    let exe = std::env::current_exe().unwrap();
+    fs::write(
+        &file,
+        format!(
+            "[dreams.idle]\nschedule='0 0 1 1 *'\ncommand='{}'",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    let idle = text_tick();
+    assert!(idle.status.success());
+    assert!(idle.stdout.is_empty() && idle.stderr.is_empty());
     fs::write(
         &file,
         "[dreams.missing]\nschedule='* * * * *'\ncommand='absent-executable'",
     )
     .unwrap();
-    let tick = sandboxed_pond(&temp)
-        .arg("--config-file")
-        .arg(&file)
-        .args(["dream", "run"])
-        .output()
-        .unwrap();
-    assert!(!tick.status.success());
+    let tick = text_tick();
+    assert_eq!(tick.status.code(), Some(1));
+    assert!(tick.stdout.is_empty());
     let error = String::from_utf8(tick.stderr).unwrap();
     assert!(
         error.lines().any(|line| {
@@ -314,11 +360,19 @@ fn malformed_entries_and_unstarted_claim_are_visible_per_dream() {
         }),
         "{error}"
     );
+    assert_eq!(error.lines().count(), 2, "{error}");
+    assert!(
+        error
+            .lines()
+            .last()
+            .unwrap()
+            .contains("one or more dreams did not complete")
+    );
     assert!(!error.contains("dream-missing.log"), "{error}");
     assert!(!state.join("dream-missing.log").exists());
     assert!(!state.join("dream-missing.json").exists());
     fs::create_dir_all(&state).unwrap();
-    fs::write(state.join("dream-claimed.json"), r#"{"first_seen_at":"2020-01-01T00:00:00Z","last_dispatched_at":"2024-01-01T00:00:00Z","last_started_at":"2023-01-01T00:00:00Z","last_finished_at":"2023-01-01T00:01:00Z","outcome":"ok"}"#).unwrap();
+    fs::write(state.join("dream-claimed.json"), r#"{"first_seen_at":"2020-01-01T00:00:00Z","last_dispatched_at":"2024-01-01T00:00:00Z","last_started_at":"2023-01-01T00:00:00Z","last_finished_at":"2023-01-01T00:01:00Z","outcome":{"kind":"ok"}}"#).unwrap();
     let jobs = r#"
 [dreams.claimed]
 schedule = "* * * * *"
@@ -359,6 +413,7 @@ schedule = "* * * * *"
         let mut args = args;
         args.extend(["--format", "json"]);
         let doc: Value = serde_json::from_str(&invoke(&args, true)).unwrap();
+        assert_no_scheduling_fields(&doc);
         for (key, problem) in [
             ("extra", "unknown field"),
             ("typed", "invalid type"),
@@ -395,7 +450,7 @@ schedule = "* * * * *"
         serde_json::from_str(&invoke(&["dream", "run", "--format", "json"], false)).unwrap();
     for key in ["claimed", "extra", "typed", "../bad", "absent"] {
         assert!(
-            tick["dreams"][key]["detail"]
+            tick["dreams"][key]["detail"]["error"]
                 .as_str()
                 .unwrap()
                 .contains("[storage].path"),
@@ -454,7 +509,7 @@ fn foreground_supervisor_records_interruptions_and_child_signals() {
             "child missed its TERM grace period"
         );
         let record: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
-        assert_eq!(record["outcome"], "interrupted");
+        assert_eq!(record["outcome"], json!({"kind":"interrupted"}));
         assert!(record["last_finished_at"].is_string());
         fs::remove_file(dir.join("ready")).unwrap();
         fs::remove_file(dir.join("terminated")).unwrap();
@@ -464,5 +519,8 @@ fn foreground_supervisor_records_interruptions_and_child_signals() {
     let exit = run().output().unwrap();
     assert!(!exit.status.success());
     let record: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
-    assert_eq!(record["outcome"]["signal"], libc::SIGTERM);
+    assert_eq!(
+        record["outcome"],
+        json!({"kind":"signal","signal":libc::SIGTERM})
+    );
 }

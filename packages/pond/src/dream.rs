@@ -111,29 +111,37 @@ fn executable(job: &DreamConfig, config: &Path) -> Result<PathBuf> {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 enum Outcome {
     Ok,
-    ExitCode(i32),
+    ExitCode {
+        code: i32,
+    },
     #[cfg(unix)]
-    Signal(i32),
+    Signal {
+        signal: i32,
+    },
     TimedOut,
     Interrupted,
-    FailedToStart(String),
-    SupervisionFailed(String),
+    FailedToStart {
+        error: String,
+    },
+    SupervisionFailed {
+        error: String,
+    },
 }
 
 impl std::fmt::Display for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ok => f.write_str("ok"),
-            Self::ExitCode(code) => write!(f, "exit {code}"),
+            Self::ExitCode { code } => write!(f, "exit {code}"),
             #[cfg(unix)]
-            Self::Signal(signal) => write!(f, "signal {signal}"),
+            Self::Signal { signal } => write!(f, "signal {signal}"),
             Self::Interrupted => f.write_str("interrupted"),
             Self::TimedOut => f.write_str("timed out"),
-            Self::SupervisionFailed(error) => write!(f, "supervision failed: {error}"),
-            Self::FailedToStart(error) => write!(f, "failed to start: {error}"),
+            Self::SupervisionFailed { error } => write!(f, "supervision failed: {error}"),
+            Self::FailedToStart { error } => write!(f, "failed to start: {error}"),
         }
     }
 }
@@ -147,7 +155,7 @@ struct Record {
     last_started_at: Option<DateTime<Utc>>,
     last_finished_at: Option<DateTime<Utc>>,
     outcome: Option<Outcome>,
-    duration_ms: Option<u64>,
+    duration_secs: Option<f64>,
 }
 
 impl Record {
@@ -159,7 +167,7 @@ impl Record {
             last_started_at: None,
             last_finished_at: None,
             outcome: None,
-            duration_ms: None,
+            duration_secs: None,
         }
     }
 
@@ -177,7 +185,7 @@ impl Record {
             last_started_at: self.last_started_at?,
             last_finished_at: self.last_finished_at,
             outcome: self.outcome,
-            duration_ms: self.duration_ms,
+            duration_secs: self.duration_secs,
         })
     }
 }
@@ -187,7 +195,7 @@ struct LastRun {
     last_started_at: DateTime<Utc>,
     last_finished_at: Option<DateTime<Utc>>,
     outcome: Option<Outcome>,
-    duration_ms: Option<u64>,
+    duration_secs: Option<f64>,
 }
 
 impl LastRun {
@@ -195,8 +203,8 @@ impl LastRun {
         use pond::output::{paint, red};
         match (&self.outcome, self.last_finished_at) {
             (Some(outcome), Some(finish)) => {
-                let elapsed = crate::brief_duration(Duration::from_millis(
-                    self.duration_ms.unwrap_or_default(),
+                let elapsed = crate::brief_duration(Duration::from_secs(
+                    self.duration_secs.unwrap_or_default() as u64,
                 ));
                 let label = if matches!(outcome, Outcome::Ok) {
                     outcome.to_string()
@@ -329,9 +337,9 @@ async fn wait_for_child(
                 #[cfg(unix)]
                 use std::os::unix::process::ExitStatusExt;
                 match status.code() {
-                    Some(code) => Ok(Outcome::ExitCode(code)),
+                    Some(code) => Ok(Outcome::ExitCode { code }),
                     #[cfg(unix)]
-                    None => status.signal().map(Outcome::Signal).context("missing dream exit signal"),
+                    None => status.signal().map(|signal| Outcome::Signal { signal }).context("missing dream exit signal"),
                     #[cfg(windows)]
                     None => Err(anyhow::anyhow!("missing dream exit code")),
                 }
@@ -521,11 +529,15 @@ impl Tick<'_> {
         let outcome = match self.spawn(key, job, now) {
             Ok(child) => wait_for_child(child, RUN_LIMIT, interrupted)
                 .await
-                .unwrap_or_else(|error| Outcome::SupervisionFailed(format!("{error:#}"))),
-            Err(error) => Outcome::FailedToStart(format!("{error:#}")),
+                .unwrap_or_else(|error| Outcome::SupervisionFailed {
+                    error: format!("{error:#}"),
+                }),
+            Err(error) => Outcome::FailedToStart {
+                error: format!("{error:#}"),
+            },
         };
         record.last_finished_at = Some(Utc::now());
-        record.duration_ms = Some(started.elapsed().as_millis() as u64);
+        record.duration_secs = Some(started.elapsed().as_secs_f64());
         let ended = outcome.to_string();
         record.outcome = Some(outcome);
         syncstate::write_json_atomic(self.dir, &path, &record)
@@ -534,7 +546,7 @@ impl Tick<'_> {
             last_started_at: now,
             last_finished_at: record.last_finished_at,
             outcome: record.outcome,
-            duration_ms: record.duration_ms,
+            duration_secs: record.duration_secs,
         }))
     }
 
@@ -606,12 +618,13 @@ enum Run {
     Dispatched,
     NotDue,
     Finished(LastRun),
-    Error(String),
+    Error { error: String },
 }
 
 impl Run {
-    fn failed(&self) -> bool {
-        matches!(self, Self::Error(_))
+    fn failed(&self, foreground: bool) -> bool {
+        matches!(self, Self::Error { .. })
+            || (foreground && matches!(self, Self::StillRunning))
             || matches!(self, Self::Finished(run) if !matches!(run.outcome, Some(Outcome::Ok)))
     }
 
@@ -621,7 +634,7 @@ impl Run {
             Self::StillRunning => "still running".into(),
             Self::NotDue => "not due".into(),
             Self::Finished(run) => run.summary(),
-            Self::Error(reason) => reason.clone(),
+            Self::Error { error } => error.clone(),
         }
     }
 }
@@ -647,7 +660,7 @@ pub(crate) struct Listing {
     name: String,
     description: Option<String>,
     schedule: Option<String>,
-    next_slot: Option<DateTime<Local>>,
+    next_slot: Option<DateTime<Utc>>,
     last_run: Option<LastRun>,
     activity: Option<Activity>,
     log: Option<PathBuf>,
@@ -741,7 +754,7 @@ pub(crate) fn listings(config: &Config, file: &Path, dir: &Path) -> BTreeMap<Str
                         cron.find_next_occurrence(&now, false)
                             .context("check schedule for a reachable fire time")
                     }) {
-                        Ok(next) => row.next_slot = Some(next),
+                        Ok(next) => row.next_slot = Some(next.to_utc()),
                         Err(error) => row.problems.push(format!("{error:#}")),
                     }
                     if let Err(error) = executable(&job, file) {
@@ -802,7 +815,9 @@ fn list(config: &Config, file: &Path, dir: &Path, format: OutputFormat) -> Resul
             &row.key,
             &row.name,
             row.schedule.as_deref().unwrap_or_default(),
-            &row.next_slot.map(|t| t.to_rfc3339()).unwrap_or_default(),
+            &row.next_slot
+                .map(|t| t.with_timezone(&Local).to_rfc3339())
+                .unwrap_or_default(),
             &row.summary(),
             &details,
         ]);
@@ -836,6 +851,7 @@ pub(crate) async fn dispatch(
     let storage = resolve_storage_location(storage, &config)
         .context("fix [storage].path or pass --storage-path")
         .map(|url| url.connection_url());
+    let foreground = wanted.is_some() && claimed_at.is_none();
     let mut runs = BTreeMap::new();
     let mut ok = true;
     for (key, value) in &config.dreams {
@@ -860,12 +876,12 @@ pub(crate) async fn dispatch(
             }
         }
         .await;
-        let run = result.unwrap_or_else(|e| Run::Error(format!("{e:#}")));
-        if run.failed()
-            || (wanted.is_some() && claimed_at.is_none() && matches!(run, Run::StillRunning))
-        {
+        let run = result.unwrap_or_else(|e| Run::Error {
+            error: format!("{e:#}"),
+        });
+        if run.failed(foreground) {
             ok = false;
-            let log = (!matches!(run, Run::Error(_))).then(|| log_path(&dir, key));
+            let log = (!matches!(run, Run::Error { .. })).then(|| log_path(&dir, key));
             crate::output_err(&format!(
                 "{key}: {}; {}",
                 run.summary(),
@@ -882,7 +898,9 @@ pub(crate) async fn dispatch(
         }
         OutputFormat::Text => {
             for (key, run) in runs {
-                output(&format!("{key}: {}", run.summary()))?;
+                if !run.failed(foreground) && (wanted.is_some() || matches!(run, Run::Dispatched)) {
+                    output(&format!("{key}: {}", run.summary()))?;
+                }
             }
         }
     }
@@ -895,6 +913,26 @@ mod tests {
 
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn run_json_omits_dispatch_detail_and_tags_supervisor_outcomes() {
+        use serde_json::{json, to_value};
+        assert_eq!(
+            to_value(Run::Dispatched).unwrap(),
+            json!({"status": "dispatched"})
+        );
+        assert_eq!(
+            to_value(Outcome::TimedOut).unwrap(),
+            json!({"kind": "timed_out"})
+        );
+        let failure = Outcome::SupervisionFailed {
+            error: "wait failed".into(),
+        };
+        assert_eq!(
+            to_value(failure).unwrap(),
+            json!({"kind": "supervision_failed", "error": "wait failed"})
+        );
+    }
 
     #[test]
     fn due_is_exclusive_at_start_and_coalesces_missed_slots() {
@@ -1081,7 +1119,7 @@ mod tests {
             wait_for_child(child, RUN_LIMIT, std::future::pending())
                 .await
                 .unwrap(),
-            Outcome::ExitCode(13)
+            Outcome::ExitCode { code: 13 }
         ));
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(30), pipe.read(&mut [0]))

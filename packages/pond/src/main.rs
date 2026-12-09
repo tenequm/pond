@@ -7071,10 +7071,8 @@ fn index_status_label(status: &IndexStatus, fold_threshold: u64) -> &'static str
     }
 }
 
-/// The per-adapter rows, shared by the initialized and never-synced documents
-/// so a host whose every source is missing reports them the same either way.
-fn local_adapters_json(local: &LocalStatus) -> Vec<serde_json::Value> {
-    local
+fn local_status_json(local: &LocalStatus) -> anyhow::Result<serde_json::Value> {
+    let adapters: Vec<_> = local
         .adapters
         .iter()
         .map(|adapter| {
@@ -7091,7 +7089,21 @@ fn local_adapters_json(local: &LocalStatus) -> Vec<serde_json::Value> {
                 "reason": adapter.reason,
             })
         })
-        .collect()
+        .collect();
+    Ok(serde_json::json!({
+        "host": local.hostname,
+        "adapters": adapters,
+        "adapters_error": local.adapters_error,
+        "dreams": serde_json::to_value(&local.dreams)?,
+        "pending_known": local.pending_known,
+        "last_sync": local
+            .last_sync
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .context("serialize last-sync record")?,
+        "next_scheduled_run_secs": local.next_run_secs,
+    }))
 }
 
 /// `pond status --format json` for a configured-but-never-synced store: no
@@ -7102,26 +7114,14 @@ fn local_adapters_json(local: &LocalStatus) -> Vec<serde_json::Value> {
 /// is not permanently storeless: `open_store` creates the destination, so the
 /// first `pond status` after such a sync materializes it.
 fn status_json_empty(resolved: &ResolvedStorage, local: &LocalStatus) -> anyhow::Result<String> {
-    let mut doc = serde_json::json!({
+    let doc = serde_json::json!({
         "pond_version": VERSION.as_str(),
         "embeddings_enabled": pond::embed::embeddings_enabled(),
         "storage": {
             "url": resolved.display(),
             "binding": resolved.binding.describe(),
         },
-        "local": {
-            "host": local.hostname,
-            "adapters": local_adapters_json(local),
-            "adapters_error": local.adapters_error,
-            "pending_known": local.pending_known,
-            "last_sync": local
-                .last_sync
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .context("serialize last-sync record")?,
-            "next_scheduled_run_secs": local.next_run_secs,
-        },
+        "local": local_status_json(local)?,
         // Explicit null so a consumer keying on `.hosts` sees the field exists
         // and `initialized: false` explains its absence.
         "hosts": serde_json::Value::Null,
@@ -7134,9 +7134,6 @@ fn status_json_empty(resolved: &ResolvedStorage, local: &LocalStatus) -> anyhow:
         },
         "initialized": false,
     });
-    if !local.dreams.is_empty() {
-        doc["local"]["dreams"] = serde_json::to_value(&local.dreams)?;
-    }
     serde_json::to_string_pretty(&doc).context("serialize status as JSON")
 }
 
@@ -7173,7 +7170,6 @@ fn status_json(
             "backlog": e.backlog,
         })
     });
-    let local_adapters = local_adapters_json(local);
     let hosts_doc = hosts.map(|hosts| {
         hosts
             .iter()
@@ -7208,19 +7204,7 @@ fn status_json(
         "indexes": indexes,
         "embedding": embedding_doc,
         "source_agents": checks.adapter_count,
-        "local": {
-            "host": local.hostname,
-            "adapters": local_adapters,
-            "adapters_error": local.adapters_error,
-            "pending_known": local.pending_known,
-            "last_sync": local
-                .last_sync
-                .as_ref()
-                .map(serde_json::to_value)
-                .transpose()
-                .context("serialize last-sync record")?,
-            "next_scheduled_run_secs": local.next_run_secs,
-        },
+        "local": local_status_json(local)?,
         "hosts": hosts_doc,
         "schedule": {
             "active": local.schedule.active,
@@ -7232,9 +7216,6 @@ fn status_json(
     });
     if !checks.findings.is_empty() {
         doc["maintenance"] = checks.findings.iter().map(finding_json).collect();
-    }
-    if !local.dreams.is_empty() {
-        doc["local"]["dreams"] = serde_json::to_value(&local.dreams)?;
     }
     serde_json::to_string_pretty(&doc).context("serialize status as JSON")
 }
@@ -8136,6 +8117,7 @@ mod tests {
         let doc: serde_json::Value =
             serde_json::from_str(&status_json_empty(&resolved, &local).unwrap()).unwrap();
         assert_eq!(doc["embeddings_enabled"], serde_json::json!(false));
+        assert_eq!(doc["local"]["dreams"], serde_json::json!({}));
     }
 
     /// The process flag is uninitialized in unit tests, i.e. disabled - so an
