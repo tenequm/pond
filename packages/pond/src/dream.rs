@@ -205,7 +205,7 @@ impl LastRun {
                 };
                 format!("{} ago - {label} in {elapsed}", crate::ago(finish))
             }
-            _ => "never run".into(),
+            _ => "started, not finished".into(),
         }
     }
 }
@@ -261,7 +261,8 @@ fn admission_lock(dir: &Path, key: &str) -> Result<Lock> {
     Ok(Lock(file))
 }
 
-fn try_lock(file: File) -> Result<Option<Lock>> {
+fn try_run_lock(dir: &Path, key: &str) -> Result<Option<Lock>> {
+    let file = lock_file(dir, key, "lock")?;
     match file.try_lock() {
         Ok(()) => Ok(Some(Lock(file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -408,7 +409,7 @@ struct Tick<'a> {
 impl Tick<'_> {
     fn dispatch_one(&self, key: &str, job: &DreamConfig) -> Result<Run> {
         let _admission = admission_lock(self.dir, key)?;
-        let Some(_run) = try_lock(lock_file(self.dir, key, "lock")?)? else {
+        let Some(_run) = try_run_lock(self.dir, key)? else {
             return Ok(Run::StillRunning);
         };
         let cron = schedule(&job.schedule)?;
@@ -491,7 +492,7 @@ impl Tick<'_> {
         // A supervisor can arrive while the tick still holds the run lock for spawn rollback.
         // Waiting on admission lets it cross that handoff without queueing behind a live run.
         let admission = admission_lock(self.dir, key)?;
-        let Some(_run) = try_lock(lock_file(self.dir, key, "lock")?)? else {
+        let Some(_run) = try_run_lock(self.dir, key)? else {
             return Ok(Run::StillRunning);
         };
         let record = read_record(self.dir, key)?.unwrap_or_else(|| Record::new(Utc::now()));
@@ -525,13 +526,16 @@ impl Tick<'_> {
         };
         record.last_finished_at = Some(Utc::now());
         record.duration_ms = Some(started.elapsed().as_millis() as u64);
+        let ended = outcome.to_string();
         record.outcome = Some(outcome);
-        syncstate::write_json_atomic(self.dir, &path, &record)?;
-        Ok(Run::Finished(
-            record
-                .into_last_run()
-                .context("finished dream has no start time")?,
-        ))
+        syncstate::write_json_atomic(self.dir, &path, &record)
+            .with_context(|| format!("dream ended ({ended}) but recording its outcome failed"))?;
+        Ok(Run::Finished(LastRun {
+            last_started_at: now,
+            last_finished_at: record.last_finished_at,
+            outcome: record.outcome,
+            duration_ms: record.duration_ms,
+        }))
     }
 
     fn log(&self, key: &str) -> Result<File> {
@@ -608,7 +612,7 @@ enum Run {
 impl Run {
     fn failed(&self) -> bool {
         matches!(self, Self::Error(_))
-            || matches!(self, Self::Finished(record) if !matches!(record.outcome, Some(Outcome::Ok)))
+            || matches!(self, Self::Finished(run) if !matches!(run.outcome, Some(Outcome::Ok)))
     }
 
     fn summary(&self) -> String {
@@ -616,7 +620,7 @@ impl Run {
             Self::Dispatched => "dispatched".into(),
             Self::StillRunning => "still running".into(),
             Self::NotDue => "not due".into(),
-            Self::Finished(record) => record.summary(),
+            Self::Finished(run) => run.summary(),
             Self::Error(reason) => reason.clone(),
         }
     }
@@ -673,9 +677,9 @@ impl Listing {
     pub(crate) fn status_line(&self) -> String {
         let mut line = self.summary();
         if self.activity.is_none()
-            && let Some(record) = &self.last_run
-            && record.last_finished_at.is_some()
-            && matches!(&record.outcome, Some(outcome) if !matches!(outcome, Outcome::Ok))
+            && let Some(run) = &self.last_run
+            && run.last_finished_at.is_some()
+            && matches!(&run.outcome, Some(outcome) if !matches!(outcome, Outcome::Ok))
         {
             line.push_str("; ");
             line.push_str(&failure_hint(self.log.as_deref()));
@@ -695,7 +699,7 @@ fn inspect_state(dir: &Path, key: &str) -> Result<(Option<Record>, Option<Activi
     if record.as_ref().is_some_and(unfinished) {
         // A probe must not briefly take the run lock out from under an arriving supervisor.
         let _admission = admission_lock(dir, key)?;
-        let available = try_lock(lock_file(dir, key, "lock")?)?;
+        let available = try_run_lock(dir, key)?;
         record = read_record(dir, key)?;
         if record.as_ref().is_some_and(unfinished) {
             activity = Some(if available.is_some() {
@@ -862,7 +866,11 @@ pub(crate) async fn dispatch(
         {
             ok = false;
             let log = (!matches!(run, Run::Error(_))).then(|| log_path(&dir, key));
-            eprintln!("{key}: {}; {}", run.summary(), failure_hint(log.as_deref()));
+            crate::output_err(&format!(
+                "{key}: {}; {}",
+                run.summary(),
+                failure_hint(log.as_deref())
+            ))?;
         }
         runs.insert(key, run);
     }
@@ -1024,19 +1032,9 @@ mod tests {
     fn state_round_trip_and_lock_skip() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        let held = try_lock(lock_file(dir, "test", "lock").unwrap())
-            .unwrap()
-            .unwrap();
-        assert!(
-            try_lock(lock_file(dir, "test", "lock").unwrap())
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            try_lock(lock_file(dir, "another", "lock").unwrap())
-                .unwrap()
-                .is_some()
-        );
+        let held = try_run_lock(dir, "test").unwrap().unwrap();
+        assert!(try_run_lock(dir, "test").unwrap().is_none());
+        assert!(try_run_lock(dir, "another").unwrap().is_some());
         assert!(read_record(dir, "test").unwrap().is_none());
         let now = Utc::now();
         syncstate::write_json_atomic(dir, &state_path(dir, "test"), &Record::new(now)).unwrap();
@@ -1046,11 +1044,7 @@ mod tests {
         );
         let duplicate = held.0.try_clone().unwrap();
         drop(held);
-        assert!(
-            try_lock(lock_file(dir, "test", "lock").unwrap())
-                .unwrap()
-                .is_some()
-        );
+        assert!(try_run_lock(dir, "test").unwrap().is_some());
         drop(duplicate);
     }
 

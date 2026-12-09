@@ -5346,7 +5346,8 @@ async fn run_sync_dry_run(
 
 /// The `--format json` error document, keeping the one-document-on-stdout
 /// contract on every exit path for `sync` (storage resolve, creds, lock,
-/// dry-run) and `status` (store open / bounded-scan failure).
+/// dry-run), `status` (store open / bounded-scan failure), and `dream`
+/// (config load, unknown key).
 fn emit_json_error(error: &anyhow::Error) -> anyhow::Result<()> {
     output(&serde_json::to_string_pretty(&serde_json::json!({
         "outcome": "error",
@@ -7584,11 +7585,11 @@ fn render_local_status(local: &LocalStatus, show_adapters_error: bool) -> anyhow
     use pond::output::{dim, green, paint, red};
 
     output("")?;
-    for (key, last) in &local.dreams {
+    for (key, listing) in &local.dreams {
         output(&format!(
             "{}     {key}: {}",
             paint("dream", dim()),
-            last.status_line()
+            listing.status_line()
         ))?;
     }
     if let Some(hostname) = &local.hostname {
