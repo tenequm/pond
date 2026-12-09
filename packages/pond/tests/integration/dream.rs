@@ -369,6 +369,13 @@ fn broken_tick_output_preserves_failure_and_later_dispatch() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1));
+        if format == "text" {
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(stdout.contains("later: dispatched"), "{stdout}");
+        } else {
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(stderr.matches("bad:").count(), 1, "{stderr}");
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let state: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
@@ -383,6 +390,17 @@ fn broken_tick_output_preserves_failure_and_later_dispatch() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+    let temp = tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    fs::write(&config, "[dreams\n").unwrap();
+    let out = sandboxed_pond(&temp)
+        .arg("--config-file")
+        .arg(&config)
+        .args(["dream", "run", "--format", "json"])
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[test]

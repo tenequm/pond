@@ -5347,12 +5347,16 @@ async fn run_sync_dry_run(
 /// The `--format json` error document, keeping the one-document-on-stdout
 /// contract on every exit path for `sync` (storage resolve, creds, lock,
 /// dry-run), `status` (store open / bounded-scan failure), and `dream`
-/// (config load, unknown key).
+/// (config load, unknown key). Written best-effort: the error that follows sets
+/// the exit status, so a closed stdout must not end the process successfully.
 fn emit_json_error(error: &anyhow::Error) -> anyhow::Result<()> {
-    output(&serde_json::to_string_pretty(&serde_json::json!({
+    use std::io::Write as _;
+    let document = serde_json::to_string_pretty(&serde_json::json!({
         "outcome": "error",
         "error": format!("{error:#}"),
-    }))?)
+    }))?;
+    let _ = writeln!(io::stdout().lock(), "{document}");
+    Ok(())
 }
 
 fn describe_lock_holder(holder: Option<&syncstate::SyncLockHolder>) -> String {
