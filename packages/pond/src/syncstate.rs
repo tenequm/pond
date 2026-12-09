@@ -55,8 +55,8 @@ pub(crate) fn state_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".pond-state"))
 }
 
-/// The directory where the scheduler log, sync lock, sync cursor, and last-sync
-/// record live.
+/// Holds sync locks, cursors, last-sync records, the scheduler log, and each
+/// dream's state record, locks and logs.
 ///
 /// On all platforms, `XDG_STATE_HOME/pond` when `XDG_STATE_HOME` is set - except
 /// on Windows, where the per-app `\pond` suffix is omitted because `state_root()`
@@ -250,12 +250,14 @@ pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T
     tmp.as_file()
         .sync_all()
         .with_context(|| format!("sync {}", tmp.path().display()))?;
+    #[cfg(unix)]
+    let directory =
+        File::open(dir).with_context(|| format!("open state directory {}", dir.display()))?;
     tmp.persist(path)
         .with_context(|| format!("install {}", path.display()))?;
     #[cfg(unix)]
-    File::open(dir)?
-        .sync_all()
-        .with_context(|| format!("sync directory {}", dir.display()))?;
+    // The rename already installed the record; a directory sync failure cannot roll it back.
+    let _ = directory.sync_all();
     Ok(())
 }
 
@@ -378,11 +380,11 @@ mod tests {
         write_sync_cursor_in(dir.path(), "store-a", &cursor).unwrap();
         assert_eq!(read_sync_cursor_in(dir.path(), "store-a"), Some(cursor));
         assert!(read_sync_cursor_in(dir.path(), "store-b").is_none());
-        assert!(
-            !sync_cursor_path(dir.path(), "store-a")
-                .with_extension("json.tmp")
-                .exists()
-        );
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files, [sync_cursor_path(dir.path(), "store-a")]);
     }
 
     #[test]
