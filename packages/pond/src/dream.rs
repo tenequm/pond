@@ -910,7 +910,8 @@ pub(crate) async fn dispatch(
             );
         }
     }
-    // A broken pipe is a successful exit for ordinary output, but cannot undo a dream failure.
+    // After a dream failure, output errors are dropped so the exit status keeps that failure;
+    // otherwise a broken pipe ends the command successfully, as for any other output.
     let write_result = |line: &str| {
         if ok {
             output(line)
