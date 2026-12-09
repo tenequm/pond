@@ -7071,6 +7071,8 @@ fn index_status_label(status: &IndexStatus, fold_threshold: u64) -> &'static str
     }
 }
 
+/// The `local` object, shared by the initialized and never-synced documents so
+/// a host reports its adapters and dreams the same way either way.
 fn local_status_json(local: &LocalStatus) -> anyhow::Result<serde_json::Value> {
     let adapters: Vec<_> = local
         .adapters
@@ -7094,7 +7096,7 @@ fn local_status_json(local: &LocalStatus) -> anyhow::Result<serde_json::Value> {
         "host": local.hostname,
         "adapters": adapters,
         "adapters_error": local.adapters_error,
-        "dreams": serde_json::to_value(&local.dreams)?,
+        "dreams": serde_json::to_value(&local.dreams).context("serialize dream listings")?,
         "pending_known": local.pending_known,
         "last_sync": local
             .last_sync
@@ -7444,9 +7446,10 @@ struct LocalStatus {
 }
 
 /// This host's relationship to the store: local sources, pending-sync counts,
-/// the last sync's outcome, and the next scheduled run. Local reads only -
-/// source tail-peeks, the cached rowmap chain, and the last-sync record; a
-/// host that never synced gets "unknown" rather than a remote scan.
+/// the last sync's outcome, each configured dream's last outcome, and the next
+/// scheduled run. Local reads only - source tail-peeks, the cached rowmap chain,
+/// the last-sync record, and per-dream state records; a host that never synced
+/// gets "unknown" rather than a remote scan.
 async fn local_status(
     loaded: &Config,
     file: &Path,

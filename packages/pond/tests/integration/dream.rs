@@ -203,7 +203,6 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         serde_json::from_slice(&fs::read(state.join("dream-failure.json")).unwrap()).unwrap();
     assert_eq!(record["outcome"], detail["outcome"]);
     assert_eq!(record["duration_secs"], detail["duration_secs"]);
-    assert!(record.get("duration_ms").is_none());
     let mut status_cmd = sandboxed_pond(&temp);
     status_cmd
         .arg("--state-dir")

@@ -203,9 +203,10 @@ impl LastRun {
         use pond::output::{paint, red};
         match (&self.outcome, self.last_finished_at) {
             (Some(outcome), Some(finish)) => {
-                let elapsed = crate::brief_duration(Duration::from_secs(
-                    self.duration_secs.unwrap_or_default() as u64,
-                ));
+                let elapsed = crate::brief_duration(
+                    Duration::try_from_secs_f64(self.duration_secs.unwrap_or_default())
+                        .unwrap_or_default(),
+                );
                 let label = if matches!(outcome, Outcome::Ok) {
                     outcome.to_string()
                 } else {
@@ -355,7 +356,8 @@ async fn wait_for_child(
             tokio::time::sleep(TERM_GRACE).await;
             result
         } else {
-            // The leader is reaped. Sweep its remaining group immediately, before the PGID can be recycled during a grace period.
+            // The leader is reaped. Sweep its remaining group immediately, before
+            // the PGID can be recycled during a grace period.
             Ok(())
         };
         let killed = signal_group(pid, libc::SIGKILL);
@@ -429,7 +431,8 @@ impl Tick<'_> {
             return Ok(Run::NotDue);
         };
         if record.schedule_since() > now {
-            // Persist the new baseline once so later ticks advance without changing the claim token or run history.
+            // Persist the new baseline once so later ticks advance without
+            // changing the claim token or run history.
             record.clock_reset_at = Some(now);
             syncstate::write_json_atomic(self.dir, &path, &record)?;
         }
@@ -507,7 +510,8 @@ impl Tick<'_> {
         if claim.is_some() && claim != record.last_dispatched_at {
             return Ok(Run::NotDue);
         }
-        // Hold admission through the claim check so a stale supervisor cannot turn away the current claim's supervisor.
+        // Hold admission through the claim check so a stale supervisor cannot
+        // turn away the current claim's supervisor.
         drop(admission);
         #[cfg(unix)]
         let interrupted = interruption()?;
