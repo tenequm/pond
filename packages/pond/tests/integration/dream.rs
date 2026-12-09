@@ -1,6 +1,10 @@
 #![expect(clippy::unwrap_used, reason = "tests fail by panicking")]
 
-use std::{fs, process::Command};
+use std::{
+    fs,
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use serde_json::Value;
 use tempfile::tempdir;
@@ -26,8 +30,8 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             std::fs::write(dir.join(&key), "").unwrap();
             let peer = if key == "success" { "failure" } else { "success" };
             let started = std::time::Instant::now();
-            while !dir.join(peer).exists() {
-                assert!(started.elapsed().as_secs() < 5, "due dreams must run concurrently");
+            while !dir.join(peer).exists() || !dir.join("release").exists() {
+                assert!(started.elapsed().as_secs() < 20, "due dreams must run concurrently");
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             println!("key={key}");
@@ -88,6 +92,10 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         let mut record: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
         assert!(record["last_started_at"].is_null());
         record["first_seen_at"] = "2024-01-01T00:00:00Z".into();
+        if key == "failure" {
+            // A dead supervisor left a start but no outcome or live lock.
+            record["last_started_at"] = "2024-01-01T00:01:00Z".into();
+        }
         fs::write(p, serde_json::to_vec(&record).unwrap()).unwrap();
     }
     let lock = fs::File::options()
@@ -102,11 +110,28 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     );
     drop(lock);
     let tick = run(&["run"], true);
-    assert_eq!(tick["dreams"]["success"]["detail"]["outcome"], "ok");
-    assert_eq!(
-        tick["dreams"]["failure"]["detail"]["outcome"]["exit_code"],
-        13
-    );
+    for key in ["success", "failure"] {
+        assert_eq!(tick["dreams"][key]["status"], "dispatched");
+    }
+    fs::write(dir.join("release"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let listing = run(&["list"], true);
+        let rows = listing["dreams"].as_array().unwrap();
+        if rows
+            .iter()
+            .all(|row| row["last_run"]["last_finished_at"].is_string())
+        {
+            assert_eq!(rows[0]["last_run"]["outcome"]["exit_code"], 13);
+            assert_eq!(rows[1]["last_run"]["outcome"], "ok");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing supervisor completion: {listing}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     run(&["run", "failure"], false);
     let status = sandboxed_pond(&temp)
         .arg("--config-file")
@@ -142,7 +167,10 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     }
     fs::write(
         &file,
-        format!("{jobs}[dreams.broken]\nschedule = 'broken'\ncommand = 'missing'\n"),
+        format!(
+            "{}[dreams.broken]\nschedule = 'broken'\ncommand = 'missing'\n",
+            jobs.replace("* * * * *", "0 0 1 1 *")
+        ),
     )
     .unwrap();
     let list = run(&["list"], true);
@@ -160,4 +188,67 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             .unwrap()
             .contains("success")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_supervisor_records_interruptions_and_child_signals() {
+    use crate::support::ChildGuard;
+    use std::{os::unix::fs::PermissionsExt, process::Stdio};
+
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let file = dir.join("config.toml");
+    let script = dir.join("command");
+    let state = dir.join("state/pond/dream-test.json");
+    fs::write(
+        &file,
+        "[dreams.test]\nschedule='* * * * *'\ncommand='command'\n",
+    )
+    .unwrap();
+    fs::write(&script, "#!/bin/sh\ntrap 'echo terminated > terminated; exit 0' TERM\necho ready > ready\nfor i in 1 2 3 4 5 6 7 8 9 10; do /bin/sleep 1; done\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = || {
+        let mut command = sandboxed_pond(&temp);
+        command
+            .current_dir(dir)
+            .arg("--config-file")
+            .arg(&file)
+            .args(["dream", "run", "test", "--format", "json"])
+            .stdout(Stdio::piped());
+        command
+    };
+    for signal in ["-TERM", "-INT"] {
+        let mut supervisor = ChildGuard(run().spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dir.join("ready").exists() {
+            assert!(supervisor.0.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline, "fixture did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            Command::new("/bin/kill")
+                .arg(signal)
+                .arg(supervisor.0.id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!supervisor.0.wait().unwrap().success());
+        assert!(
+            dir.join("terminated").exists(),
+            "child missed its TERM grace period"
+        );
+        let record: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        assert_eq!(record["outcome"], "interrupted");
+        assert!(record["last_finished_at"].is_string());
+        fs::remove_file(dir.join("ready")).unwrap();
+        fs::remove_file(dir.join("terminated")).unwrap();
+    }
+
+    fs::write(&script, "#!/bin/sh\nkill -TERM $$\n").unwrap();
+    let exit = run().output().unwrap();
+    assert!(!exit.status.success());
+    let record: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    assert_eq!(record["outcome"]["signal"], libc::SIGTERM);
 }

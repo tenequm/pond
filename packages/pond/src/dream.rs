@@ -21,9 +21,11 @@ const RUN_LIMIT: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum DreamCmd {
-    /// Start all due dreams, or run one named dream immediately.
+    /// Dispatch due dreams, or run one named dream in the foreground.
     Run {
         key: Option<String>,
+        #[arg(long, hide = true, requires = "key")]
+        claimed_at: Option<DateTime<Utc>>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
@@ -105,6 +107,7 @@ enum Outcome {
     #[cfg(unix)]
     Signal(i32),
     TimedOut,
+    Interrupted,
     FailedToStart(String),
 }
 
@@ -115,6 +118,7 @@ impl std::fmt::Display for Outcome {
             Self::ExitCode(code) => write!(f, "exit {code}"),
             #[cfg(unix)]
             Self::Signal(signal) => write!(f, "signal {signal}"),
+            Self::Interrupted => f.write_str("interrupted"),
             Self::TimedOut => f.write_str("timed out"),
             Self::FailedToStart(error) => write!(f, "failed to start: {error}"),
         }
@@ -124,6 +128,7 @@ impl std::fmt::Display for Outcome {
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     first_seen_at: DateTime<Utc>,
+    last_dispatched_at: Option<DateTime<Utc>>,
     last_started_at: Option<DateTime<Utc>>,
     last_finished_at: Option<DateTime<Utc>>,
     outcome: Option<Outcome>,
@@ -134,6 +139,7 @@ impl Record {
     fn new(now: DateTime<Utc>) -> Self {
         Self {
             first_seen_at: now,
+            last_dispatched_at: None,
             last_started_at: None,
             last_finished_at: None,
             outcome: None,
@@ -195,30 +201,33 @@ impl Drop for Lock {
     }
 }
 
-fn try_lock(dir: &Path, key: &str) -> Result<Option<Lock>> {
+fn lock_file(dir: &Path, key: &str, suffix: &str) -> Result<File> {
     validate_key(key)?;
     fs::create_dir_all(dir)?;
-    let path = dir.join(format!("dream-{key}.lock"));
-    let file = File::options()
+    let path = dir.join(format!("dream-{key}.{suffix}"));
+    File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(&path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
+        .with_context(|| format!("cannot open {}", path.display()))
+}
+
+fn try_lock(file: File) -> Result<Option<Lock>> {
     match file.try_lock() {
         Ok(()) => Ok(Some(Lock(file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("cannot lock {}", path.display()))
-        }
+        Err(fs::TryLockError::Error(error)) => Err(error).context("cannot take dream lock"),
     }
 }
 
 fn due(cron: &Cron, state: Option<&Record>, now: DateTime<Local>) -> Result<bool> {
     let Some(state) = state else { return Ok(false) };
     let since = state
-        .last_started_at
+        .last_dispatched_at
+        .max(state.last_started_at)
+        .max(state.last_finished_at)
         .unwrap_or(state.first_seen_at)
         .with_timezone(&Local);
     Ok(cron
@@ -227,70 +236,184 @@ fn due(cron: &Cron, state: Option<&Record>, now: DateTime<Local>) -> Result<bool
         <= now)
 }
 
-async fn wait_for_child(mut child: tokio::process::Child, limit: Duration) -> Result<Outcome> {
-    if let Ok(status) = tokio::time::timeout(limit, child.wait()).await {
-        let status = status.context("waiting for dream process")?;
-        if status.success() {
-            return Ok(Outcome::Ok);
-        }
-        #[cfg(unix)]
-        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-            return Ok(Outcome::Signal(signal));
-        }
-        return Ok(Outcome::ExitCode(
-            status.code().context("child has no exit code")?,
-        ));
+#[cfg(unix)]
+fn signal_group(pid: i32, signal: i32) -> std::io::Result<()> {
+    // SAFETY: pid is a positive child group ID; only signal 0 probes it after reaping.
+    #[expect(unsafe_code, reason = "std cannot signal a Unix process group")]
+    if unsafe { libc::kill(-pid, signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
+}
+
+fn interruption() -> Result<impl Future<Output = ()>> {
+    #[cfg(unix)]
+    let (mut stop, mut interrupt) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::interrupt())?,
+        )
+    };
+    #[cfg(windows)]
+    let (mut stop, mut interrupt) = (
+        tokio::signal::windows::ctrl_break()?,
+        tokio::signal::windows::ctrl_c()?,
+    );
+    Ok(async move {
+        tokio::select! { _ = stop.recv() => (), _ = interrupt.recv() => () }
+    })
+}
+
+async fn wait_for_child(
+    mut child: tokio::process::Child,
+    limit: Duration,
+    interrupted: impl Future<Output = ()>,
+) -> Result<Outcome> {
+    let outcome = tokio::select! {
+        biased;
+        _ = interrupted => Outcome::Interrupted,
+        result = tokio::time::timeout(limit, child.wait()) => match result {
+            Ok(status) => {
+                let status = status.context("waiting for dream process")?;
+                if status.success() {
+                    return Ok(Outcome::Ok);
+                }
+                #[cfg(unix)]
+                if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+                    return Ok(Outcome::Signal(signal));
+                }
+                return Ok(Outcome::ExitCode(status.code().context("missing dream exit code")?));
+            }
+            Err(_) => Outcome::TimedOut,
+        }
+    };
     #[cfg(unix)]
     {
-        let pid = child.id().context("missing dream process group")? as i32;
-        // SAFETY: the unreaped child leads a private process group with its pid as pgid.
-        #[expect(unsafe_code, reason = "std cannot signal a Unix process group")]
-        if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error).context("killing timed-out dream process group");
-            }
+        let pid = i32::try_from(child.id().context("missing dream process group")?)?;
+        let terminated = signal_group(pid, libc::SIGTERM);
+        // Keep the leader unreaped through the grace period: descendants may ignore TERM.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let killed = signal_group(pid, libc::SIGKILL);
+        child.wait().await.context("reaping dream")?;
+        // Darwin can return EPERM for a group containing only the zombie leader.
+        if let Err(error) = terminated.and(killed)
+            && !signal_group(pid, 0).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+        {
+            return Err(error).context("terminating dream process group");
         }
     }
     #[cfg(windows)]
-    child.start_kill()?;
-    child.wait().await.context("reaping timed-out dream")?;
-    Ok(Outcome::TimedOut)
+    {
+        let killed = child.start_kill();
+        child.wait().await.context("reaping dream")?;
+        killed.context("terminating dream")?;
+    }
+    Ok(outcome)
 }
 
 struct Tick<'a> {
     dir: &'a Path,
     config: &'a Path,
     storage: &'a str,
-    manual: bool,
 }
 
 impl Tick<'_> {
-    async fn run_one(&self, key: &str, job: &DreamConfig) -> Result<Run> {
-        let Some(_lock) = try_lock(self.dir, key)? else {
+    fn dispatch_one(&self, key: &str, job: &DreamConfig) -> Result<Run> {
+        let Some(_admission) = try_lock(lock_file(self.dir, key, "dispatch.lock")?)? else {
+            return Ok(Run::StillRunning);
+        };
+        let Some(_run) = try_lock(lock_file(self.dir, key, "lock")?)? else {
             return Ok(Run::StillRunning);
         };
         let now = Utc::now();
         let state = read_record(self.dir, key)?;
         let path = state_path(self.dir, key);
-        if !self.manual {
-            let cron = schedule(&job.schedule)?;
-            if !due(&cron, state.as_ref(), now.with_timezone(&Local))? {
-                if state.is_none() {
-                    syncstate::write_json_atomic(self.dir, &path, &Record::new(now))?;
-                }
-                executable(job, self.config)?;
-                return Ok(Run::NotDue);
+        if !due(
+            &schedule(&job.schedule)?,
+            state.as_ref(),
+            now.with_timezone(&Local),
+        )? {
+            if state.is_none() {
+                syncstate::write_json_atomic(self.dir, &path, &Record::new(now))?;
             }
+            executable(job, self.config)?;
+            return Ok(Run::NotDue);
         }
-        let mut record = Record::new(state.map_or(now, |r| r.first_seen_at));
+        let log = self.log(key)?;
+        let mut supervisor = std::process::Command::new(std::env::current_exe()?);
+        supervisor
+            .arg("--state-dir")
+            .arg(std::path::absolute(syncstate::state_root())?)
+            .args(["dream", "run", key, "--claimed-at"])
+            .arg(now.to_rfc3339())
+            .env("POND_CONFIG_FILE", self.config)
+            .env("POND_STORAGE_PATH", self.storage)
+            .stdin(Stdio::null())
+            .stderr(log.try_clone()?)
+            .stdout(log);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut supervisor, 0);
+        #[cfg(windows)]
+        {
+            const DETACHED_PROCESS: u32 = 0x8;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+            std::os::windows::process::CommandExt::creation_flags(
+                &mut supervisor,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            );
+        }
+        let mut record = state.context("missing scheduling baseline")?;
+        let previous_claim = record.last_dispatched_at.replace(now);
+        syncstate::write_json_atomic(self.dir, &path, &record)?;
+        // The OS adopts the detached supervisor when this one-shot dispatcher exits.
+        if let Err(error) = supervisor.spawn() {
+            record.last_dispatched_at = previous_claim;
+            syncstate::write_json_atomic(self.dir, &path, &record)?;
+            return Err(error).context("starting dream supervisor");
+        }
+        Ok(Run::Dispatched)
+    }
+
+    async fn run_one(
+        &self,
+        key: &str,
+        job: &DreamConfig,
+        claim: Option<DateTime<Utc>>,
+    ) -> Result<Run> {
+        // A dispatched supervisor can arrive before its dispatcher's short reservation ends.
+        let admission = lock_file(self.dir, key, "dispatch.lock")?;
+        admission.lock()?;
+        let admission = Lock(admission);
+        let Some(_run) = try_lock(lock_file(self.dir, key, "lock")?)? else {
+            return Ok(Run::StillRunning);
+        };
+        drop(admission);
+        let mut record = read_record(self.dir, key)?.unwrap_or_else(|| Record::new(Utc::now()));
+        if claim.is_some() && claim != record.last_dispatched_at {
+            return Ok(Run::NotDue);
+        }
+        #[cfg(unix)]
+        let interrupted = interruption()?;
+        #[cfg(windows)]
+        let interrupted = if claim.is_some() {
+            // DETACHED_PROCESS has no console to deliver control events.
+            futures::future::Either::Left(std::future::pending())
+        } else {
+            futures::future::Either::Right(interruption()?)
+        };
+        let now = Utc::now();
+        record.last_dispatched_at = None;
         record.last_started_at = Some(now);
+        record.last_finished_at = None;
+        record.outcome = None;
+        record.duration_ms = None;
+        let path = state_path(self.dir, key);
         syncstate::write_json_atomic(self.dir, &path, &record)?;
         let started = Instant::now();
-        let spawn = self.spawn(key, job, now);
-        let outcome = match spawn {
-            Ok(child) => wait_for_child(child, RUN_LIMIT).await?,
+        let outcome = match self.spawn(key, job, now) {
+            Ok(child) => wait_for_child(child, RUN_LIMIT, interrupted).await?,
             Err(error) => Outcome::FailedToStart(format!("{error:#}")),
         };
         record.last_finished_at = Some(Utc::now());
@@ -300,20 +423,24 @@ impl Tick<'_> {
         Ok(Run::Finished(record))
     }
 
+    fn log(&self, key: &str) -> Result<File> {
+        let path = self.dir.join(format!("dream-{key}.log"));
+        let mut options = File::options();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(&path)
+            .with_context(|| format!("check write access to {}", path.display()))
+    }
+
     fn spawn(
         &self,
         key: &str,
         job: &DreamConfig,
         now: DateTime<Utc>,
     ) -> Result<tokio::process::Child> {
-        let log_path = self.dir.join(format!("dream-{key}.log"));
-        let mut options = File::options();
-        options.create(true).append(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut log = options
-            .open(&log_path)
-            .with_context(|| format!("check write access to {}", log_path.display()))?;
+        let mut log = self.log(key)?;
         if log.metadata()?.len() > 0 {
             // The previous command may have ended without a newline.
             writeln!(log)?;
@@ -342,25 +469,21 @@ impl Tick<'_> {
 #[serde(rename_all = "snake_case", tag = "status", content = "detail")]
 enum Run {
     StillRunning,
+    Dispatched,
     NotDue,
     Finished(Record),
     Error(String),
 }
 
 impl Run {
-    fn failed(&self, manual: bool) -> bool {
-        match self {
-            Self::Error(_) => true,
-            Self::Finished(record) => {
-                matches!(record.outcome, Some(Outcome::FailedToStart(_)))
-                    || (manual && !matches!(record.outcome, Some(Outcome::Ok)))
-            }
-            _ => false,
-        }
+    fn failed(&self) -> bool {
+        matches!(self, Self::Error(_))
+            || matches!(self, Self::Finished(record) if !matches!(record.outcome, Some(Outcome::Ok)))
     }
 
     fn summary(&self) -> String {
         match self {
+            Self::Dispatched => "dispatched".into(),
             Self::StillRunning => "still running".into(),
             Self::NotDue => "not due".into(),
             Self::Finished(record) => record.summary(),
@@ -462,7 +585,12 @@ pub(crate) async fn dispatch(
     let file = std::path::absolute(file)?;
     let config = Config::load(&file)?;
     let dir = syncstate::pond_state_dir();
-    let DreamCmd::Run { key, format } = command else {
+    let DreamCmd::Run {
+        key,
+        format,
+        claimed_at,
+    } = command
+    else {
         list(&config, &file, &dir, command.format())?;
         return Ok(true);
     };
@@ -477,31 +605,24 @@ pub(crate) async fn dispatch(
         dir: &dir,
         config: &file,
         storage: url.as_str(),
-        manual: key.is_some(),
     };
-    let runs = futures::future::join_all(
-        config
-            .dreams
-            .iter()
-            .filter(|(k, _)| key.as_ref().is_none_or(|wanted| wanted == *k))
-            .map(|(key, job)| {
-                let tick = &tick;
-                async move {
-                    let run = tick
-                        .run_one(key, job)
-                        .await
-                        .unwrap_or_else(|e| Run::Error(format!("{e:#}")));
-                    (key, run)
-                }
-            }),
-    )
-    .await;
-    let ok = runs.iter().all(|(_, run)| !run.failed(tick.manual));
+    let mut runs = BTreeMap::new();
+    for (name, job) in &config.dreams {
+        let result = match &key {
+            Some(wanted) if wanted != name => continue,
+            Some(_) => tick.run_one(name, job, claimed_at).await,
+            None => tick.dispatch_one(name, job),
+        };
+        runs.insert(
+            name,
+            result.unwrap_or_else(|e| Run::Error(format!("{e:#}"))),
+        );
+    }
+    let ok = runs.values().all(|run| !run.failed());
     match format {
         OutputFormat::Json => {
-            let dreams = runs.into_iter().collect::<BTreeMap<_, _>>();
             output(&serde_json::to_string_pretty(
-                &serde_json::json!({"dreams": dreams}),
+                &serde_json::json!({"dreams": runs}),
             )?)?;
         }
         OutputFormat::Text => {
@@ -534,8 +655,16 @@ mod tests {
         assert!(due(&cron, Some(&state), now + chrono::Duration::minutes(15)).unwrap());
         let late = now + chrono::Duration::minutes(59);
         assert!(due(&cron, Some(&state), late).unwrap());
+        // A second tick sees the reservation even before the supervisor writes its start.
+        state.last_dispatched_at = Some(late.to_utc());
+        assert!(!due(&cron, Some(&state), late).unwrap());
+        state.last_dispatched_at = None;
         state.last_started_at = Some(late.to_utc());
         assert!(!due(&cron, Some(&state), late).unwrap());
+        let next_hour = now + chrono::Duration::hours(1);
+        assert!(due(&cron, Some(&state), next_hour).unwrap());
+        state.last_finished_at = Some(next_hour.to_utc());
+        assert!(!due(&cron, Some(&state), next_hour).unwrap());
     }
 
     #[test]
@@ -575,9 +704,19 @@ mod tests {
     fn state_round_trip_and_lock_skip() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        let held = try_lock(dir, "test").unwrap().unwrap();
-        assert!(try_lock(dir, "test").unwrap().is_none());
-        assert!(try_lock(dir, "another").unwrap().is_some());
+        let held = try_lock(lock_file(dir, "test", "lock").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            try_lock(lock_file(dir, "test", "lock").unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            try_lock(lock_file(dir, "another", "lock").unwrap())
+                .unwrap()
+                .is_some()
+        );
         assert!(read_record(dir, "test").unwrap().is_none());
         let now = Utc::now();
         syncstate::write_json_atomic(dir, &state_path(dir, "test"), &Record::new(now)).unwrap();
@@ -585,8 +724,14 @@ mod tests {
             read_record(dir, "test").unwrap().unwrap().first_seen_at,
             now
         );
+        let duplicate = held.0.try_clone().unwrap();
         drop(held);
-        assert!(try_lock(dir, "test").unwrap().is_some());
+        assert!(
+            try_lock(lock_file(dir, "test", "lock").unwrap())
+                .unwrap()
+                .is_some()
+        );
+        drop(duplicate);
     }
 
     #[cfg(unix)]
@@ -595,7 +740,7 @@ mod tests {
         use tokio::io::AsyncReadExt;
         // A surviving grandchild would keep the pipe open after the shell was reaped.
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "sleep 30 & echo ready; wait"])
+            .args(["-c", "trap '' TERM; sleep 30 & echo ready; wait"])
             .process_group(0)
             .stdout(Stdio::piped())
             .spawn()
@@ -605,7 +750,7 @@ mod tests {
         pipe.read_exact(&mut ready).await.unwrap();
         assert_eq!(&ready, b"ready\n");
         assert!(matches!(
-            wait_for_child(child, Duration::from_millis(10))
+            wait_for_child(child, Duration::from_millis(10), std::future::pending())
                 .await
                 .unwrap(),
             Outcome::TimedOut

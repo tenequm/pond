@@ -859,8 +859,8 @@ pi-coding-agent that is ~/.pi/agent and the files land in sessions/<slug>/.")]
     /// Run and inspect scheduled operator commands.
     #[command(after_long_help = "Examples:
   pond dream list                  show schedules and recent outcomes
-  pond dream run                   start due dreams and wait for them
-  pond dream run journal           run journal now")]
+  pond dream run                   dispatch due dreams and return
+  pond dream run journal           run journal now and wait")]
     Dream {
         #[command(subcommand)]
         command: dream::DreamCmd,

@@ -3,7 +3,7 @@ Run and inspect scheduled operator commands
 Usage: pond dream [OPTIONS] <COMMAND>
 
 Commands:
-  run   Start all due dreams, or run one named dream immediately
+  run   Dispatch due dreams, or run one named dream in the foreground
   list  Show schedules, next slots and last outcomes
   help  Print this message or the help of the given subcommand(s)
 
@@ -32,5 +32,5 @@ Global options:
 
 Examples:
   pond dream list                  show schedules and recent outcomes
-  pond dream run                   start due dreams and wait for them
-  pond dream run journal           run journal now
+  pond dream run                   dispatch due dreams and return
+  pond dream run journal           run journal now and wait

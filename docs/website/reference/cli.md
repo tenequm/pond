@@ -51,12 +51,14 @@ Use a five-field cron expression in local time. Supply a path to an executable t
 ```sh
 pond dream list                  # next local slot, last result, config errors
 pond dream run journal           # run this dream now and wait
-pond dream run                   # run all due dreams and wait
+pond dream run                   # dispatch due dreams and return
 pond dream list --format json
 pond dream run --format json
 ```
 
-The first tick records when it saw each dream. Subsequent ticks start it once if any slots passed since its last start (or first sighting). Due commands run in parallel. A busy dream is skipped. Pond terminates runs after one hour, including their process group on Unix. A scheduled tick records a child's unsuccessful exit and continues. A manual run exits unsuccessfully if the command fails. Configuration, launch and state errors make the tick exit unsuccessfully after the other dreams finish.
+The first tick records when it saw each dream. Scheduling begins at the next cron slot. Later ticks claim each due dream once, start a separate supervisor for it, and exit. Missed slots coalesce into one run. Slots during a run are skipped. A long run leaves later ticks free to dispatch other dreams.
+
+The tick reports dispatch errors as they occur. Use `pond dream list` for the eventual result, including a failure to start, an exit code, a signal, a timeout or an interruption. A manual run waits and returns an unsuccessful exit status if the command fails. Each supervisor enforces a one-hour limit. On Unix a timeout, SIGTERM or SIGINT makes it terminate the command's process group, then kill any survivors after a short grace period.
 
 The command inherits the tick's environment plus `POND_DREAM` (key), `POND_STORAGE_PATH` (resolved storage URL) and `POND_CONFIG_FILE` (absolute config path). It reads EOF on stdin. Both output streams append to `dream-<key>.log`, with a UTC timestamp for each run. Logs live under `$XDG_STATE_HOME/pond` or `~/.local/state/pond` on Unix, and in `%LOCALAPPDATA%\pond\state` by default on Windows. Run `pond status` for the latest outcomes.
 
@@ -64,7 +66,7 @@ The command inherits the tick's environment plus `POND_DREAM` (key), `POND_STORA
 
 Register the tick separately from the sync schedule. Replace the pond binary path in these examples with the absolute path from `command -v pond`. Set the same config and state locations you use interactively if they differ from the defaults.
 
-On macOS, save this as `~/Library/LaunchAgents/local.pond.dream.plist`:
+On macOS each supervisor starts in its own process group, so the dispatcher can use the default launchd process-group cleanup. Save it as `~/Library/LaunchAgents/local.pond.dream.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -83,16 +85,18 @@ On macOS, save this as `~/Library/LaunchAgents/local.pond.dream.plist`:
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.pond.dream.plist
 ```
 
-On Linux, save the service as `~/.config/systemd/user/pond-dream.service`:
+On Linux, set `KillMode=process` so stopping the one-shot dispatcher leaves its supervisors running. With the default kill mode, systemd terminates the whole service control group. [systemd.kill(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html)
+
+Save the service as `~/.config/systemd/user/pond-dream.service`:
 
 ```ini
 [Unit]
-Description=Run due pond dreams
+Description=Dispatch due pond dreams
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/pond dream run
-TimeoutStartSec=infinity
+KillMode=process
 ```
 
 Save the timer beside it as `pond-dream.timer`:

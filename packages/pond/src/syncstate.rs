@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -240,11 +241,21 @@ fn write_sync_cursor_in(dir: &Path, store_key: &str, cursor: &SyncCursor) -> Res
 /// so none of them may land in pieces.
 pub(crate) fn write_json_atomic<T: Serialize>(dir: &Path, path: &Path, value: &T) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create temporary state for {}", path.display()))?;
     let bytes = serde_json::to_vec_pretty(value)
         .with_context(|| format!("serialize {}", path.display()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("failed to install {}", path.display()))?;
+    tmp.write_all(&bytes)
+        .with_context(|| format!("write {}", tmp.path().display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync {}", tmp.path().display()))?;
+    tmp.persist(path)
+        .with_context(|| format!("install {}", path.display()))?;
+    #[cfg(unix)]
+    File::open(dir)?
+        .sync_all()
+        .with_context(|| format!("sync directory {}", dir.display()))?;
     Ok(())
 }
 
