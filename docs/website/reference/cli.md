@@ -32,7 +32,9 @@ pond <command> --help   # full flags for any command
 
 ### `pond status --format json`
 
-One machine-readable document for scripting. Top-level keys: `initialized` (whether the store has been set up), `pond_version` (the producing binary's version, so consumers can pin the format), `storage`, `corpus`, `indexes`, `embedding` (null-valued when semantic search is off), `source_agents` (count of distinct source agents in the store), `local` (this host's adapters + pending-sync counts, last sync, next scheduled run), `hosts`, and `schedule` (`{active, backend, every}`).
+One machine-readable document for scripting. Top-level keys: `initialized` (whether the store has been set up), `pond_version` (the producing binary's version, so consumers can pin the format), `storage`, `corpus`, `indexes`, `embedding` (null-valued when semantic search is off), `source_agents` (count of distinct source agents in the store), `local` (this host's adapters + pending-sync counts, last sync, next scheduled run, and configured dreams keyed by dream key), `hosts`, and `schedule` (`{active, backend, every}`).
+
+Each entry in `local.dreams` has the same fields as a `pond dream list --format json` row, including the last run record (or null), activity and problems.
 
 ## Scheduled operator commands
 
@@ -46,7 +48,7 @@ schedule = "*/30 9-22 * * 1-5"
 command = "~/bin/dream-journal"
 ```
 
-Use a five-field cron expression in local time. Supply a path to an executable that takes no arguments. A leading `~` expands to your home directory and relative paths resolve beside the config file. Put arguments or pipelines inside your own executable. On Windows use a native `.exe` or `.com`.
+Use a five-field cron expression in local time. Supply a path to an executable that takes no arguments. The command path supports the same home and environment variable expansion as other config paths. Relative paths resolve beside the config file. Put arguments or pipelines inside your own executable. On Windows use a native `.exe` or `.com`.
 
 ```sh
 pond dream list                  # next local slot, last result, config errors
@@ -56,11 +58,13 @@ pond dream list --format json
 pond dream run --format json
 ```
 
-The first tick records when it saw each dream. Scheduling begins at the next cron slot. Later ticks claim each due dream once, start a separate supervisor for it, and exit. Missed slots coalesce into one run. Slots during a run are skipped. A long run leaves later ticks free to dispatch other dreams.
+For a key with no saved state, the first tick records when it saw the dream. Scheduling begins at the next cron slot. Reusing a key resumes its saved schedule history. Later ticks claim each due dream once, start a separate supervisor for it, and exit. Missed slots coalesce into one run. Slots during a run are skipped. A long run leaves later ticks free to dispatch other dreams.
 
-The tick reports dispatch errors as they occur. Use `pond dream list` for the eventual result, including a failure to start, an exit code, a signal, a timeout or an interruption. A manual run waits and returns an unsuccessful exit status if the command fails. Each supervisor enforces a one-hour limit. On Unix a timeout, SIGTERM or SIGINT makes it terminate the command's process group, then kill any survivors after a short grace period.
+The tick reports dispatch errors as they occur. Use `pond dream list` for the eventual result, including a failure to start, an exit code, a signal, a timeout or an interruption. A manual run waits and exits non-zero if the command fails or the dream is already running. A tick skips a busy dream successfully. Neither queues a second run.
 
-The command inherits the tick's environment plus `POND_DREAM` (key), `POND_STORAGE_PATH` (resolved storage URL) and `POND_CONFIG_FILE` (absolute config path). It reads EOF on stdin. Both output streams append to `dream-<key>.log`, with a UTC timestamp for each run. Logs live under `$XDG_STATE_HOME/pond` or `~/.local/state/pond` on Unix, and in `%LOCALAPPDATA%\pond\state` by default on Windows. Run `pond status` for the latest outcomes.
+Each supervisor enforces a one-hour limit. On Unix, a timeout or a supervisor receiving SIGHUP, SIGQUIT, SIGTERM or SIGINT sends TERM to the command's process group, then KILL after a short grace period. When the command exits on its own, the supervisor kills any background children still in its group. A supervisor killed with SIGKILL cannot clean up its group. On Windows a timeout terminates the command's own process; its descendants can survive.
+
+The command inherits the tick's environment plus `POND_DREAM` (key), `POND_STORAGE_PATH` (resolved storage URL), `POND_CONFIG_FILE` (absolute config path) and `XDG_STATE_HOME` (resolved state root). It reads EOF on stdin. Both output streams append to `dream-<key>.log`, with a UTC timestamp for each run. Before a run, a log larger than 10 MiB is renamed to `dream-<key>.log.1`, replacing the previous backup. Dream logs, JSON records and lock files live under `$XDG_STATE_HOME/pond` or `~/.local/state/pond` on Unix, and directly under `$XDG_STATE_HOME` on Windows (default `%LOCALAPPDATA%\pond\state`). Run `pond status` for the latest outcomes.
 
 ### Schedule the tick
 
