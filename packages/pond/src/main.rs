@@ -463,7 +463,7 @@ struct StoreArgs {
     )]
     config: Option<PathBuf>,
     /// Directory holding pond's per-host state: the sync lock, sync cursor,
-    /// last-sync record, and scheduler log. Must be absolute. The argument form of
+    /// last-sync record, scheduler log, and dream records, locks and logs. Must be absolute. The argument form of
     /// `XDG_STATE_HOME`; hidden because the scheduler bakes it into a task
     /// rather than anyone typing it.
     #[arg(long = "state-dir", global = true, hide = true, value_name = "PATH")]
@@ -1450,7 +1450,8 @@ async fn run() -> anyhow::Result<()> {
             // bounded-scan error) still emits the one-document-on-stdout JSON
             // contract instead of empty stdout + an anyhow dump on stderr.
             let outcome: anyhow::Result<()> = async {
-            let loaded = Config::load(config_path(config))?;
+            let file = config_path(config);
+            let loaded = Config::load(&file)?;
             let (resolved, store) = open_store(storage_path, &loaded, false, false, OpenMode::ReadWrite).await?;
             let store_key = pond::substrate::store_key(resolved.lance_url());
             if !store.initialized().await? {
@@ -1459,7 +1460,7 @@ async fn run() -> anyhow::Result<()> {
                 // carry them, or a host whose sources are all absent loses the
                 // only surface that names them.
                 let local =
-                    local_status(&loaded, &store, &store_key, crate::schedule::status_snapshot()).await;
+                    local_status(&loaded, &file, &store, &store_key, crate::schedule::status_snapshot()).await;
                 let has_adapters = match loaded.resolve_adapters(None) {
                     Ok(resolved) => !resolved.is_empty(),
                     // A config that will not resolve is not "no adapters":
@@ -1568,6 +1569,7 @@ async fn run() -> anyhow::Result<()> {
                 // both the rendered line and the next-run estimate.
                 let local = local_status(
                     &loaded,
+                    &file,
                     &store,
                     &store_key,
                     crate::schedule::status_snapshot(),
@@ -2022,7 +2024,7 @@ async fn run() -> anyhow::Result<()> {
             let format = command.format();
             match dream::dispatch(command, config_path(config), storage_path).await {
                 Ok(true) => {}
-                Ok(false) => bail!("one or more dreams failed; see the reported outcomes"),
+                Ok(false) => bail!("one or more dreams did not complete; see pond dream list"),
                 Err(error) => {
                     if matches!(format, OutputFormat::Json) {
                         emit_json_error(&error)?;
@@ -2640,10 +2642,7 @@ async fn run_config_command(
             output("")?;
 
             let mut table = new_table();
-            table.set_header(
-                ["setting", "value", "source"]
-                    .map(|h| Cell::new(h).add_attributes(vec![Attribute::Dim, Attribute::Bold])),
-            );
+            table.set_header(["setting", "value", "source"].map(header_cell));
             let value = serde_json::to_value(&loaded).context("serialize config for display")?;
             let mut rows = Vec::new();
             flatten_config(String::new(), &value, &mut rows);
@@ -7441,7 +7440,7 @@ struct LocalAdapterStatus {
 }
 
 struct LocalStatus {
-    dreams: std::collections::BTreeMap<String, String>,
+    dreams: std::collections::BTreeMap<String, dream::Listing>,
     hostname: Option<String>,
     adapters: Vec<LocalAdapterStatus>,
     /// A malformed `[adapters]` section (e.g. a bad `path` array) empties
@@ -7468,6 +7467,7 @@ struct LocalStatus {
 /// host that never synced gets "unknown" rather than a remote scan.
 async fn local_status(
     loaded: &Config,
+    file: &Path,
     store: &Store,
     store_key: &str,
     schedule: crate::schedule::ScheduleSnapshot,
@@ -7567,7 +7567,7 @@ async fn local_status(
             })
     };
     LocalStatus {
-        dreams: dream::last_outcomes(loaded),
+        dreams: dream::listings(loaded, file, &syncstate::pond_state_dir()),
         hostname,
         adapters,
         adapters_error,
@@ -7585,7 +7585,11 @@ fn render_local_status(local: &LocalStatus, show_adapters_error: bool) -> anyhow
 
     output("")?;
     for (key, last) in &local.dreams {
-        output(&format!("{}     {key}: {last}", paint("dream", dim())))?;
+        output(&format!(
+            "{}     {key}: {}",
+            paint("dream", dim()),
+            last.status_line()
+        ))?;
     }
     if let Some(hostname) = &local.hostname {
         output(&format!("{}      {hostname}", paint("host", dim())))?;
@@ -7881,6 +7885,10 @@ fn render_indexes_line(health: &IndexHealth) -> String {
         paint("indexes", dim())
     };
     format!("{label}   {body}")
+}
+
+fn header_cell(label: &str) -> Cell {
+    Cell::new(label).add_attributes(vec![Attribute::Dim, Attribute::Bold])
 }
 
 /// House style for `pond status` tables: borderless, dynamic-width, no inner
@@ -8905,8 +8913,15 @@ mod tests {
             let sub = root
                 .find_subcommand_mut(&name)
                 .expect("visible subcommand exists");
-            expect_test::expect_file![format!("snapshots/help_{name}.txt")]
-                .assert_eq(&sub.render_long_help().to_string());
+            let mut help = sub.render_long_help().to_string();
+            if name == "dream" {
+                for verb in ["run", "list"] {
+                    let child = sub.find_subcommand_mut(verb).expect("dream verb exists");
+                    help.push('\n');
+                    help.push_str(&child.render_help().to_string());
+                }
+            }
+            expect_test::expect_file![format!("snapshots/help_{name}.txt")].assert_eq(&help);
         }
     }
 

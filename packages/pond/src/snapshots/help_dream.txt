@@ -34,3 +34,34 @@ Examples:
   pond dream list                  show schedules and recent outcomes
   pond dream run                   dispatch due dreams and return
   pond dream run journal           run journal now and wait
+
+Dispatch due dreams, or run one named dream in the foreground
+
+Usage: pond dream run [OPTIONS] [KEY]
+
+Arguments:
+  [KEY]  Dream key to run now. Omit to dispatch due dreams
+
+Options:
+      --format <FORMAT>  Output format for the results [default: text] [possible values: text, json]
+  -h, --help             Print help (see more with '--help')
+
+Global options:
+      --storage-path <URL>  Storage destination: a local path or remote URL [env: POND_STORAGE_PATH]
+      --config-file <PATH>  Config file to read (default: `~/.config/pond/config.toml`) [env: POND_CONFIG_FILE]
+  -v, --verbose...          Increase logging verbosity
+  -q, --quiet...            Decrease logging verbosity
+
+Show schedules, next slots and last outcomes
+
+Usage: pond dream list [OPTIONS]
+
+Options:
+      --format <FORMAT>  Output format for the results [default: text] [possible values: text, json]
+  -h, --help             Print help (see more with '--help')
+
+Global options:
+      --storage-path <URL>  Storage destination: a local path or remote URL [env: POND_STORAGE_PATH]
+      --config-file <PATH>  Config file to read (default: `~/.config/pond/config.toml`) [env: POND_CONFIG_FILE]
+  -v, --verbose...          Increase logging verbosity
+  -q, --quiet...            Decrease logging verbosity

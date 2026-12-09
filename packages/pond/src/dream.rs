@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Local, Utc};
 use clap::Subcommand;
 use croner::Cron;
-use pond::config::{Config, DreamConfig};
+use pond::config::Config;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
@@ -26,14 +26,17 @@ const LOG_LIMIT: u64 = 10 * 1024 * 1024;
 pub(crate) enum DreamCmd {
     /// Dispatch due dreams, or run one named dream in the foreground.
     Run {
+        /// Dream key to run now. Omit to dispatch due dreams.
         key: Option<String>,
         #[arg(long, hide = true, requires = "key")]
         claimed_at: Option<DateTime<Utc>>,
+        /// Output format for the results.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
     /// Show schedules, next slots and last outcomes.
     List {
+        /// Output format for the results.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
@@ -71,21 +74,26 @@ fn schedule(spec: &str) -> Result<Cron> {
         .context("set schedule to a valid five-field cron expression")
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DreamConfig {
+    name: Option<String>,
+    description: Option<String>,
+    schedule: String,
+    command: PathBuf,
+}
+
+fn parse_job(key: &str, value: &serde_json::Value) -> Result<DreamConfig> {
+    validate_key(key)?;
+    DreamConfig::deserialize(value)
+        .with_context(|| format!("fix [dreams.{key}] in the config file"))
+}
+
 fn executable(job: &DreamConfig, config: &Path) -> Result<PathBuf> {
-    let path = if let Ok(tail) = job.command.strip_prefix("~") {
-        pond::config::home_dir()
-            .context("cannot expand ~; set command to an absolute path")?
-            .join(tail)
-    } else {
-        config
-            .parent()
-            .context("config has no parent directory")?
-            .join(&job.command)
-    };
-    ensure!(
-        path.is_absolute(),
-        "set command to an absolute path or a path relative to the config file"
-    );
+    let path = config
+        .parent()
+        .context("config has no parent directory")?
+        .join(pond::adapter::expand_home(job.command.clone()));
     #[cfg(windows)]
     let runnable = path.is_file()
         && path
@@ -165,13 +173,19 @@ impl Record {
     }
 
     fn summary(&self) -> String {
-        match (&self.outcome, self.last_started_at) {
-            (Some(outcome), Some(start)) => format!(
-                "{}  {outcome}  {} ms",
-                start.with_timezone(&Local).to_rfc3339(),
-                self.duration_ms.unwrap_or_default()
-            ),
-            (_, Some(start)) => format!("{}  unfinished", start.with_timezone(&Local).to_rfc3339()),
+        use pond::output::{paint, red};
+        match (&self.outcome, self.last_finished_at) {
+            (Some(outcome), Some(finish)) => {
+                let elapsed = crate::brief_duration(Duration::from_millis(
+                    self.duration_ms.unwrap_or_default(),
+                ));
+                let label = if matches!(outcome, Outcome::Ok) {
+                    outcome.to_string()
+                } else {
+                    format!("{}: {outcome}", paint("FAILED", red()))
+                };
+                format!("{} ago - {label} in {elapsed}", crate::ago(finish))
+            }
             _ => "never run".into(),
         }
     }
@@ -191,22 +205,6 @@ fn read_record(dir: &Path, key: &str) -> Result<Option<Record>> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
     }
-}
-
-pub(crate) fn last_outcomes(config: &Config) -> BTreeMap<String, String> {
-    let dir = syncstate::pond_state_dir();
-    config
-        .dreams
-        .keys()
-        .map(|key| {
-            let summary = match read_record(&dir, key) {
-                Ok(Some(record)) => record.summary(),
-                Ok(None) => "never run".into(),
-                Err(error) => format!("{error:#}"),
-            };
-            (key.clone(), summary)
-        })
-        .collect()
 }
 
 struct Lock(File);
@@ -567,43 +565,136 @@ impl Run {
 }
 
 #[derive(Serialize)]
-struct Listing<'a> {
-    key: &'a str,
-    name: &'a str,
-    description: Option<&'a str>,
-    schedule: &'a str,
+#[serde(rename_all = "snake_case")]
+enum Activity {
+    Dispatched,
+    Running,
+    Abandoned,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Listing {
+    key: String,
+    name: String,
+    description: Option<String>,
+    schedule: Option<String>,
     next_slot: Option<DateTime<Local>>,
     last_run: Option<Record>,
+    activity: Option<Activity>,
+    log: Option<PathBuf>,
     problems: Vec<String>,
 }
 
-fn list(config: &Config, file: &Path, dir: &Path, format: OutputFormat) -> Result<()> {
-    let mut rows = Vec::new();
-    let now = Local::now();
-    for (key, job) in &config.dreams {
-        let mut problems = Vec::new();
-        let next = schedule(&job.schedule).and_then(|cron| {
-            cron.find_next_occurrence(&now, false)
-                .context("check schedule for a reachable fire time")
-        });
-        let next_slot = next.map_err(|e| problems.push(format!("{e:#}"))).ok();
-        if let Err(e) = executable(job, file) {
-            problems.push(format!("{e:#}"));
+impl Listing {
+    fn summary(&self) -> String {
+        match self.activity {
+            Some(Activity::Running) => "running".into(),
+            Some(Activity::Abandoned) => "abandoned".into(),
+            Some(Activity::Dispatched) => format!(
+                "dispatched, never started (see {})",
+                self.log
+                    .as_deref()
+                    .unwrap_or(Path::new("dream log"))
+                    .display()
+            ),
+            None => self
+                .last_run
+                .as_ref()
+                .map(Record::summary)
+                .unwrap_or_else(|| "never run".into()),
         }
-        let last_run = read_record(dir, key).unwrap_or_else(|e| {
-            problems.push(format!("{e:#}"));
-            None
-        });
-        rows.push(Listing {
-            key,
-            name: job.name.as_deref().unwrap_or(key),
-            description: job.description.as_deref(),
-            schedule: &job.schedule,
-            next_slot,
-            last_run,
-            problems,
-        });
     }
+
+    pub(crate) fn status_line(&self) -> String {
+        let mut line = self.summary();
+        for problem in &self.problems {
+            line.push_str(" - ");
+            line.push_str(problem);
+        }
+        line
+    }
+}
+
+fn inspect_state(dir: &Path, key: &str) -> Result<(Option<Record>, Option<Activity>)> {
+    let mut record = read_record(dir, key)?;
+    let unfinished = |r: &Record| r.last_started_at.is_some() && r.last_finished_at.is_none();
+    let mut activity = None;
+    if record.as_ref().is_some_and(unfinished) {
+        // A probe must not briefly take the run lock out from under an arriving supervisor.
+        let _admission = admission_lock(dir, key)?;
+        let available = try_lock(lock_file(dir, key, "lock")?)?;
+        record = read_record(dir, key)?;
+        if record.as_ref().is_some_and(unfinished) {
+            activity = Some(if available.is_some() {
+                Activity::Abandoned
+            } else {
+                Activity::Running
+            });
+        }
+    }
+    if record.as_ref().is_some_and(|r| {
+        r.last_dispatched_at
+            .is_some_and(|claim| Some(claim) > r.last_started_at || Some(claim) == r.clock_reset_at)
+    }) {
+        activity = Some(Activity::Dispatched);
+    }
+    Ok((record, activity))
+}
+
+pub(crate) fn listings(config: &Config, file: &Path, dir: &Path) -> BTreeMap<String, Listing> {
+    let now = Local::now();
+    config
+        .dreams
+        .iter()
+        .map(|(key, value)| {
+            let mut row = Listing {
+                key: key.clone(),
+                name: key.clone(),
+                description: None,
+                schedule: None,
+                next_slot: None,
+                last_run: None,
+                activity: None,
+                log: None,
+                problems: Vec::new(),
+            };
+            match parse_job(key, value) {
+                Ok(job) => {
+                    match schedule(&job.schedule).and_then(|cron| {
+                        cron.find_next_occurrence(&now, false)
+                            .context("check schedule for a reachable fire time")
+                    }) {
+                        Ok(next) => row.next_slot = Some(next),
+                        Err(error) => row.problems.push(format!("{error:#}")),
+                    }
+                    if let Err(error) = executable(&job, file) {
+                        row.problems.push(format!("{error:#}"));
+                    }
+                    row.name = job.name.unwrap_or_else(|| key.clone());
+                    row.description = job.description;
+                    row.schedule = Some(job.schedule);
+                }
+                Err(error) => row.problems.push(format!("{error:#}")),
+            }
+            if validate_key(key).is_ok() {
+                row.log = Some(dir.join(format!("dream-{key}.log")));
+                match inspect_state(dir, key) {
+                    Ok((record, activity)) => {
+                        row.last_run = record;
+                        row.activity = activity;
+                    }
+                    Err(error) => row.problems.push(format!("{error:#}")),
+                }
+            }
+            (key.clone(), row)
+        })
+        .collect()
+}
+
+fn list(config: &Config, file: &Path, dir: &Path, format: OutputFormat) -> Result<()> {
+    let rows = listings(config, file, dir)
+        .into_values()
+        .collect::<Vec<_>>();
     if matches!(format, OutputFormat::Json) {
         return output(&serde_json::to_string_pretty(
             &serde_json::json!({"dreams": rows}),
@@ -622,29 +713,22 @@ fn list(config: &Config, file: &Path, dir: &Path, format: OutputFormat) -> Resul
             "last run",
             "description / problems",
         ]
-        .map(|h| {
-            comfy_table::Cell::new(h).add_attributes(vec![
-                comfy_table::Attribute::Dim,
-                comfy_table::Attribute::Bold,
-            ])
-        }),
+        .map(crate::header_cell),
     );
     for row in rows {
         let details = row
             .description
+            .as_deref()
             .into_iter()
             .chain(row.problems.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join("\n");
         table.add_row([
-            row.key,
-            row.name,
-            row.schedule,
+            &row.key,
+            &row.name,
+            row.schedule.as_deref().unwrap_or_default(),
             &row.next_slot.map(|t| t.to_rfc3339()).unwrap_or_default(),
-            &row.last_run
-                .as_ref()
-                .map(Record::summary)
-                .unwrap_or_else(|| "never run".into()),
+            &row.summary(),
             &details,
         ]);
     }
@@ -660,7 +744,7 @@ pub(crate) async fn dispatch(
     let config = Config::load(&file)?;
     let dir = syncstate::pond_state_dir();
     let DreamCmd::Run {
-        key,
+        key: wanted,
         format,
         claimed_at,
     } = command
@@ -668,31 +752,56 @@ pub(crate) async fn dispatch(
         list(&config, &file, &dir, command.format())?;
         return Ok(true);
     };
-    if let Some(key) = &key
+    if let Some(key) = &wanted
         && !config.dreams.contains_key(key)
     {
         let keys = config.dreams.keys().cloned().collect::<Vec<_>>().join(", ");
         bail!("unknown dream {key:?}; configured keys: [{keys}]");
     }
-    let url = resolve_storage_location(storage, &config)?.connection_url();
-    let tick = Tick {
-        dir: &dir,
-        config: &file,
-        storage: url.as_str(),
-    };
+    let storage = resolve_storage_location(storage, &config)
+        .context("fix [storage].path or pass --storage-path")
+        .map(|url| url.connection_url());
     let mut runs = BTreeMap::new();
-    for (name, job) in &config.dreams {
-        let result = match &key {
-            Some(wanted) if wanted != name => continue,
-            Some(_) => tick.run_one(name, job, claimed_at).await,
-            None => tick.dispatch_one(name, job),
-        };
-        runs.insert(
-            name,
-            result.unwrap_or_else(|e| Run::Error(format!("{e:#}"))),
-        );
+    let mut ok = true;
+    for (key, value) in &config.dreams {
+        if wanted.as_ref().is_some_and(|wanted| wanted != key) {
+            continue;
+        }
+        let result: Result<Run> = async {
+            let url = storage
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let job = parse_job(key, value)?;
+            let tick = Tick {
+                dir: &dir,
+                config: &file,
+                storage: url.as_str(),
+            };
+            if wanted.is_some() {
+                schedule(&job.schedule)?;
+                tick.run_one(key, &job, claimed_at).await
+            } else {
+                tick.dispatch_one(key, &job)
+            }
+        }
+        .await;
+        let run = result.unwrap_or_else(|e| Run::Error(format!("{e:#}")));
+        if run.failed()
+            || (wanted.is_some() && claimed_at.is_none() && matches!(run, Run::StillRunning))
+        {
+            ok = false;
+            if validate_key(key).is_ok() {
+                eprintln!(
+                    "{key}: {}; see pond dream list and {}",
+                    run.summary(),
+                    dir.join(format!("dream-{key}.log")).display()
+                );
+            } else {
+                eprintln!("{key}: {}; see pond dream list", run.summary());
+            }
+        }
+        runs.insert(key, run);
     }
-    let ok = runs.values().all(|run| !run.failed());
     match format {
         OutputFormat::Json => {
             output(&serde_json::to_string_pretty(

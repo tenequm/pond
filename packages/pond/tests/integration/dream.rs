@@ -36,6 +36,7 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             }
             println!("key={key}");
             println!("storage={}", env::var("POND_STORAGE_PATH").unwrap());
+            println!("state={}", env::var("XDG_STATE_HOME").unwrap());
             println!("config={}", env::var("POND_CONFIG_FILE").unwrap());
             eprintln!("stderr={}", env::var("DREAM_FIXTURE").unwrap());
             if key == "failure" { std::process::exit(13); }
@@ -56,7 +57,8 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         .map(|key| format!("[dreams.{key}]\nschedule = '* * * * *'\ncommand = '{exe}'\n"))
         .join("");
     fs::write(&file, &jobs).unwrap();
-    let state = dir.join("state");
+    let root = dir.join("pinned");
+    let state = root.clone();
     let state = if cfg!(windows) {
         state
     } else {
@@ -65,6 +67,8 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     let storage = "s3+https://unused.invalid/bucket/test?creds=work";
     let run = |args: &[&str], ok: bool| -> Value {
         let out = sandboxed_pond(&temp)
+            .arg("--state-dir")
+            .arg(&root)
             .arg("--config-file")
             .arg(&file)
             .arg("--storage-path")
@@ -105,14 +109,34 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         .unwrap();
     lock.try_lock().unwrap();
     assert_eq!(
-        run(&["run", "success"], true)["dreams"]["success"]["status"],
+        run(&["run", "success"], false)["dreams"]["success"]["status"],
         "still_running"
     );
     drop(lock);
-    let tick = run(&["run"], true);
+    assert_eq!(run(&["list"], true)["dreams"][0]["activity"], "abandoned");
+    let ticks = std::thread::scope(|scope| {
+        let other = scope.spawn(|| run(&["run"], true));
+        [run(&["run"], true), other.join().unwrap()]
+    });
+    let deadline = Instant::now() + Duration::from_secs(120);
     for key in ["success", "failure"] {
-        assert_eq!(tick["dreams"][key]["status"], "dispatched");
+        assert_eq!(
+            ticks
+                .iter()
+                .filter(|tick| tick["dreams"][key]["status"] == "dispatched")
+                .count(),
+            1
+        );
+        while !dir.join(key).exists() {
+            assert!(Instant::now() < deadline, "missing {key} readiness");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
+    let busy = run(&["run"], true);
+    for key in ["success", "failure"] {
+        assert_eq!(busy["dreams"][key]["status"], "still_running");
+    }
+    assert_eq!(run(&["list"], true)["dreams"][0]["activity"], "running");
     fs::write(dir.join("release"), "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
@@ -134,6 +158,8 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     }
     run(&["run", "failure"], false);
     let status = sandboxed_pond(&temp)
+        .arg("--state-dir")
+        .arg(&root)
         .arg("--config-file")
         .arg(&file)
         .args(["status", "--format", "json"])
@@ -145,11 +171,15 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         String::from_utf8_lossy(&status.stderr)
     );
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert!(
-        status["local"]["dreams"]["failure"]
-            .as_str()
-            .unwrap()
-            .contains("exit 13")
+    let failure = &status["local"]["dreams"]["failure"];
+    assert_eq!(failure["last_run"]["outcome"]["exit_code"], 13);
+    assert!(failure["last_run"]["duration_ms"].is_u64());
+    assert_eq!(failure["problems"], serde_json::json!([]));
+    assert_eq!(failure["key"], "failure");
+    assert_eq!(failure["schedule"], "* * * * *");
+    assert_eq!(
+        failure["last_run"],
+        run(&["list"], true)["dreams"][0]["last_run"]
     );
     let log = fs::read_to_string(state.join("dream-failure.log")).unwrap();
     assert_eq!(log.lines().filter(|l| l.starts_with("=== ")).count(), 2);
@@ -158,6 +188,7 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         "stderr=inherited",
         &format!("config={}", file.display()),
         &format!("storage={storage}"),
+        &format!("state={}", root.display()),
     ] {
         assert_eq!(
             log.lines().filter(|l| *l == expected).count(),
@@ -178,6 +209,15 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     let tick = run(&["run"], false);
     assert_eq!(tick["dreams"]["broken"]["status"], "error");
     assert!(tick["dreams"]["success"].is_object());
+    assert_eq!(
+        run(&["run", "broken"], false)["dreams"]["broken"]["status"],
+        "error"
+    );
+    fs::write(
+        &file,
+        "[dreams.broken]\nschedule = '* * * * *'\ncommand = 'missing'",
+    )
+    .unwrap();
     assert!(
         run(&["run", "broken"], false)["dreams"]["broken"]["detail"]["outcome"]["failed_to_start"]
             .is_string()
@@ -186,8 +226,110 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         run(&["run", "unknown"], false)["error"]
             .as_str()
             .unwrap()
-            .contains("success")
+            .contains("broken")
     );
+}
+
+#[test]
+fn malformed_entries_and_unstarted_claim_are_visible_per_dream() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    let file = dir.join("config.toml");
+    let state = if cfg!(windows) {
+        dir.join("state")
+    } else {
+        dir.join("state/pond")
+    };
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("dream-claimed.json"), r#"{"first_seen_at":"2020-01-01T00:00:00Z","last_dispatched_at":"2024-01-01T00:00:00Z","last_started_at":"2023-01-01T00:00:00Z","last_finished_at":"2023-01-01T00:01:00Z","outcome":"ok"}"#).unwrap();
+    let jobs = r#"
+[dreams.claimed]
+schedule = "* * * * *"
+command = "missing"
+[dreams.extra]
+command = "missing"
+schedule = "* * * * *"
+args = []
+[dreams.typed]
+command = "missing"
+schedule = 5
+[dreams."../bad"]
+schedule = "* * * * *"
+command = "missing"
+[dreams.absent]
+schedule = "* * * * *"
+"#;
+    fs::write(&file, jobs).unwrap();
+    let invoke = |args: &[&str], ok: bool| {
+        let out = sandboxed_pond(&temp)
+            .arg("--config-file")
+            .arg(&file)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for args in [vec!["dream", "list"], vec!["status"]] {
+        let text = invoke(&args, true);
+        assert!(text.contains("dispatched, never started"));
+        assert!(text.contains("dream-claimed.log"));
+        let mut args = args;
+        args.extend(["--format", "json"]);
+        let doc: Value = serde_json::from_str(&invoke(&args, true)).unwrap();
+        for (key, problem) in [
+            ("extra", "unknown field"),
+            ("typed", "invalid type"),
+            ("../bad", "rename dream"),
+            ("absent", "missing field"),
+        ] {
+            let row = if args[0] == "status" {
+                &doc["local"]["dreams"][key]
+            } else {
+                doc["dreams"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["key"] == key)
+                    .unwrap()
+            };
+            assert!(
+                row["problems"][0].as_str().unwrap().contains(problem),
+                "{row}"
+            );
+            assert!(row["last_run"].is_null());
+        }
+    }
+    fs::write(
+        &file,
+        format!(
+            "{jobs}\n[adapters.claude-code]\nenabled = true\npath = {:?}\n",
+            dir.join("absent-source").display().to_string()
+        ),
+    )
+    .unwrap();
+    invoke(&["sync", "--dry-run", "--format", "json"], true);
+    fs::write(
+        &file,
+        format!("{jobs}\n[storage]\npath = 'ftp://invalid/bucket'"),
+    )
+    .unwrap();
+    let tick: Value =
+        serde_json::from_str(&invoke(&["dream", "run", "--format", "json"], false)).unwrap();
+    for key in ["claimed", "extra", "typed", "../bad", "absent"] {
+        assert!(
+            tick["dreams"][key]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("[storage].path"),
+            "{tick}"
+        );
+    }
 }
 
 #[cfg(unix)]
