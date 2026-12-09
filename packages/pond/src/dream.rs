@@ -308,20 +308,22 @@ async fn wait_for_child(
     };
     #[cfg(unix)]
     {
-        let terminated = signal_group(pid, libc::SIGTERM);
-        if !terminated
-            .as_ref()
-            .is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
-        {
+        let terminated = if child.id().is_some() {
+            let result = signal_group(pid, libc::SIGTERM);
             tokio::time::sleep(TERM_GRACE).await;
-            let killed = signal_group(pid, libc::SIGKILL);
-            child.wait().await.context("reaping dream")?;
-            // Darwin can return EPERM for a group containing only the zombie leader.
-            if let Err(error) = terminated.and(killed)
-                && !signal_group(pid, 0).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
-            {
-                return Err(error).context("terminating dream process group");
-            }
+            result
+        } else {
+            // The leader is reaped. Sweep its remaining group immediately, before the PGID can be recycled during a grace period.
+            Ok(())
+        };
+        let killed = signal_group(pid, libc::SIGKILL);
+        child.wait().await.context("reaping dream")?;
+        // Darwin can return EPERM for a group containing only the zombie leader.
+        if let Err(error) = terminated.and(killed)
+            && error.raw_os_error() != Some(libc::ESRCH)
+            && !signal_group(pid, 0).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+        {
+            return Err(error).context("terminating dream process group");
         }
     }
     #[cfg(windows)]
