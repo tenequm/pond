@@ -62,13 +62,19 @@ For a key with no saved state, the first tick records when it saw the dream. Sch
 
 The tick reports dispatch errors as they occur. Use `pond dream list` for the eventual result, including a failure to start, an exit code, a signal, a timeout or an interruption. A manual run waits and exits non-zero if the command fails or the dream is already running. A tick skips a busy dream successfully. Neither queues a second run.
 
-Each supervisor enforces a one-hour limit. On Unix, a timeout or a supervisor receiving SIGHUP, SIGQUIT, SIGTERM or SIGINT sends TERM to the command's process group, then KILL after a short grace period. When the command exits on its own, the supervisor kills any background children still in its group. A supervisor killed with SIGKILL cannot clean up its group. On Windows a timeout terminates the command's own process; its descendants can survive.
+Each supervisor enforces a one-hour limit. On Unix, a timeout or a supervisor receiving SIGHUP, SIGQUIT, SIGTERM or SIGINT sends TERM to the command's process group, then KILL after a short grace period. When the command exits on its own, the supervisor kills any background children still in its group. A supervisor killed with SIGKILL cannot clean up its group. On Windows a timeout terminates the command's own process; its descendants can survive. Forcibly stopping a Windows supervisor can also leave its command running. If the dream shows as abandoned, check for the command before running it again.
 
 The command inherits the tick's environment plus `POND_DREAM` (key), `POND_STORAGE_PATH` (resolved storage URL), `POND_CONFIG_FILE` (absolute config path) and `XDG_STATE_HOME` (resolved state root). It reads EOF on stdin. Both output streams append to `dream-<key>.log`, with a UTC timestamp for each run. Before a run, a log larger than 10 MiB is renamed to `dream-<key>.log.1`, replacing the previous backup. Dream logs, JSON records and lock files live under `$XDG_STATE_HOME/pond` or `~/.local/state/pond` on Unix, and directly under `$XDG_STATE_HOME` on Windows (default `%LOCALAPPDATA%\pond\state`). Run `pond status` for the latest outcomes.
 
 ### Schedule the tick
 
-Register the tick separately from the sync schedule. Replace the pond binary path in these examples with the absolute path from `command -v pond`. Set the same config and state locations you use interactively if they differ from the defaults.
+Register the tick separately from the sync schedule. On Unix, replace the pond binary path in these examples with the absolute path from `command -v pond`. Set the same config and state locations you use interactively if they differ from the defaults.
+
+On Windows, create a Task Scheduler trigger that repeats every minute indefinitely. Set the action's program to the absolute path to `pondw.exe` and use these arguments, replacing the paths with your own:
+
+```text
+--log "C:\pond\tick.log" -- "C:\pond\pond.exe" --config-file "C:\pond\config.toml" --state-dir "C:\pond\state" dream run
+```
 
 On macOS each supervisor starts in its own process group, so the dispatcher can use the default launchd process-group cleanup. Save it as `~/Library/LaunchAgents/local.pond.dream.plist`:
 
