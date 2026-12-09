@@ -172,6 +172,25 @@ impl Record {
             .unwrap_or(self.first_seen_at)
     }
 
+    fn into_last_run(self) -> Option<LastRun> {
+        Some(LastRun {
+            last_started_at: self.last_started_at?,
+            last_finished_at: self.last_finished_at,
+            outcome: self.outcome,
+            duration_ms: self.duration_ms,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct LastRun {
+    last_started_at: DateTime<Utc>,
+    last_finished_at: Option<DateTime<Utc>>,
+    outcome: Option<Outcome>,
+    duration_ms: Option<u64>,
+}
+
+impl LastRun {
     fn summary(&self) -> String {
         use pond::output::{paint, red};
         match (&self.outcome, self.last_finished_at) {
@@ -508,7 +527,11 @@ impl Tick<'_> {
         record.duration_ms = Some(started.elapsed().as_millis() as u64);
         record.outcome = Some(outcome);
         syncstate::write_json_atomic(self.dir, &path, &record)?;
-        Ok(Run::Finished(record))
+        Ok(Run::Finished(
+            record
+                .into_last_run()
+                .context("finished dream has no start time")?,
+        ))
     }
 
     fn log(&self, key: &str) -> Result<File> {
@@ -578,7 +601,7 @@ enum Run {
     StillRunning,
     Dispatched,
     NotDue,
-    Finished(Record),
+    Finished(LastRun),
     Error(String),
 }
 
@@ -621,7 +644,7 @@ pub(crate) struct Listing {
     description: Option<String>,
     schedule: Option<String>,
     next_slot: Option<DateTime<Local>>,
-    last_run: Option<Record>,
+    last_run: Option<LastRun>,
     activity: Option<Activity>,
     log: Option<PathBuf>,
     problems: Vec<String>,
@@ -642,7 +665,7 @@ impl Listing {
             None => self
                 .last_run
                 .as_ref()
-                .map(Record::summary)
+                .map(LastRun::summary)
                 .unwrap_or_else(|| "never run".into()),
         }
     }
@@ -730,7 +753,7 @@ pub(crate) fn listings(config: &Config, file: &Path, dir: &Path) -> BTreeMap<Str
                 row.log = Some(log_path(dir, key));
                 match inspect_state(dir, key) {
                     Ok((record, activity)) => {
-                        row.last_run = record;
+                        row.last_run = record.and_then(Record::into_last_run);
                         row.activity = activity;
                     }
                     Err(error) => row.problems.push(format!("{error:#}")),
@@ -742,9 +765,7 @@ pub(crate) fn listings(config: &Config, file: &Path, dir: &Path) -> BTreeMap<Str
 }
 
 fn list(config: &Config, file: &Path, dir: &Path, format: OutputFormat) -> Result<()> {
-    let rows = listings(config, file, dir)
-        .into_values()
-        .collect::<Vec<_>>();
+    let rows = listings(config, file, dir);
     if matches!(format, OutputFormat::Json) {
         return output(&serde_json::to_string_pretty(
             &serde_json::json!({"dreams": rows}),
@@ -765,7 +786,7 @@ fn list(config: &Config, file: &Path, dir: &Path, format: OutputFormat) -> Resul
         ]
         .map(crate::header_cell),
     );
-    for row in rows {
+    for row in rows.into_values() {
         let details = row
             .description
             .as_deref()

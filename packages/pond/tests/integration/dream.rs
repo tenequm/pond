@@ -11,6 +11,13 @@ use tempfile::tempdir;
 
 use crate::support::sandboxed_pond;
 
+fn assert_no_scheduling_fields(doc: &Value) {
+    let json = doc.to_string();
+    for field in ["first_seen_at", "clock_reset_at", "last_dispatched_at"] {
+        assert!(!json.contains(&format!(r#""{field}":"#)), "{json}");
+    }
+}
+
 #[test]
 fn binary_runs_operator_executable_and_records_each_outcome() {
     let temp = tempdir().unwrap();
@@ -84,13 +91,22 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        serde_json::from_slice(&out.stdout).unwrap()
+        let doc = serde_json::from_slice(&out.stdout).unwrap();
+        assert_no_scheduling_fields(&doc);
+        doc
     };
-    assert_eq!(run(&["list"], true)["dreams"].as_array().unwrap().len(), 2);
+    let initial = run(&["list"], true);
+    let rows = initial["dreams"].as_object().unwrap();
+    assert_eq!(rows.len(), 2);
+    for key in ["success", "failure"] {
+        assert_eq!(rows[key]["key"], key);
+    }
     assert!(!state.exists());
     let first = run(&["run"], true);
+    let baseline = run(&["list"], true);
     for key in ["success", "failure"] {
         assert_eq!(first["dreams"][key]["status"], "not_due");
+        assert_eq!(baseline["dreams"][key].get("last_run"), Some(&Value::Null));
         let p = state.join(format!("dream-{key}.json"));
         let mut record: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
         assert!(record["last_started_at"].is_null());
@@ -112,7 +128,10 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         "still_running"
     );
     drop(lock);
-    assert_eq!(run(&["list"], true)["dreams"][0]["activity"], "abandoned");
+    assert_eq!(
+        run(&["list"], true)["dreams"]["failure"]["activity"],
+        "abandoned"
+    );
     let ticks = std::thread::scope(|scope| {
         let other = scope.spawn(|| run(&["run"], true));
         [run(&["run"], true), other.join().unwrap()]
@@ -135,18 +154,22 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     for key in ["success", "failure"] {
         assert_eq!(busy["dreams"][key]["status"], "still_running");
     }
-    assert_eq!(run(&["list"], true)["dreams"][0]["activity"], "running");
+    let running = run(&["list"], true);
+    let row = &running["dreams"]["failure"];
+    assert_eq!(row["activity"], "running");
+    assert!(row["last_run"]["last_started_at"].is_string());
+    assert_eq!(row["last_run"].get("last_finished_at"), Some(&Value::Null));
     fs::write(dir.join("release"), "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let listing = run(&["list"], true);
-        let rows = listing["dreams"].as_array().unwrap();
+        let rows = listing["dreams"].as_object().unwrap();
         if rows
-            .iter()
+            .values()
             .all(|row| row["last_run"]["last_finished_at"].is_string())
         {
-            assert_eq!(rows[0]["last_run"]["outcome"]["exit_code"], 13);
-            assert_eq!(rows[1]["last_run"]["outcome"], "ok");
+            assert_eq!(rows["failure"]["last_run"]["outcome"]["exit_code"], 13);
+            assert_eq!(rows["success"]["last_run"]["outcome"], "ok");
             break;
         }
         assert!(
@@ -155,7 +178,15 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    run(&["run", "failure"], false);
+    let run_result = run(&["run", "failure"], false);
+    let finished = &run_result["dreams"]["failure"];
+    assert_eq!(finished["status"], "finished");
+    let detail = &finished["detail"];
+    assert!(detail["last_started_at"].is_string());
+    assert!(detail["last_finished_at"].is_string());
+    assert_eq!(detail["outcome"]["exit_code"], 13);
+    assert!(detail["duration_ms"].is_u64());
+    assert_eq!(detail.as_object().unwrap().len(), 4);
     let mut status_cmd = sandboxed_pond(&temp);
     status_cmd
         .arg("--state-dir")
@@ -187,15 +218,15 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
         String::from_utf8_lossy(&status.stderr)
     );
     let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_no_scheduling_fields(&status);
     let failure = &status["local"]["dreams"]["failure"];
-    assert_eq!(failure["last_run"]["outcome"]["exit_code"], 13);
-    assert!(failure["last_run"]["duration_ms"].is_u64());
+    assert_eq!(&failure["last_run"], detail);
     assert_eq!(failure["problems"], serde_json::json!([]));
     assert_eq!(failure["key"], "failure");
     assert_eq!(failure["schedule"], "* * * * *");
     assert_eq!(
         failure["last_run"],
-        run(&["list"], true)["dreams"][0]["last_run"]
+        run(&["list"], true)["dreams"]["failure"]["last_run"]
     );
     let log = fs::read_to_string(failure_log).unwrap();
     assert_eq!(log.lines().filter(|l| l.starts_with("=== ")).count(), 2);
@@ -221,7 +252,13 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     )
     .unwrap();
     let list = run(&["list"], true);
-    assert_eq!(list["dreams"][0]["problems"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        list["dreams"]["broken"]["problems"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let tick = run(&["run"], false);
     assert_eq!(tick["dreams"]["broken"]["status"], "error");
     assert!(tick["dreams"]["success"].is_object());
@@ -331,12 +368,7 @@ schedule = "* * * * *"
             let row = if args[0] == "status" {
                 &doc["local"]["dreams"][key]
             } else {
-                doc["dreams"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|row| row["key"] == key)
-                    .unwrap()
+                &doc["dreams"][key]
             };
             assert!(
                 row["problems"][0].as_str().unwrap().contains(problem),
