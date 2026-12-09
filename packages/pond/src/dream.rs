@@ -346,6 +346,37 @@ async fn wait_for_child(
     outcome
 }
 
+#[cfg(windows)]
+#[expect(unsafe_code, reason = "Windows pipe inheritance is a per-handle flag")]
+fn keep_tick_pipes_local() -> std::io::Result<()> {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(handle: RawHandle) -> u32;
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    const FILE_TYPE_PIPE: u32 = 3;
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    // Redirecting supervisor stdio still lets Windows inherit other open pipe handles.
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: These process-owned handles remain open during the query and flag change.
+        unsafe {
+            if GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Tick<'a> {
     dir: &'a Path,
     config: &'a Path,
@@ -394,6 +425,7 @@ impl Tick<'_> {
         {
             const DETACHED_PROCESS: u32 = 0x8;
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+            keep_tick_pipes_local().context("protecting tick pipes from inheritance")?;
             std::os::windows::process::CommandExt::creation_flags(
                 &mut supervisor,
                 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
@@ -1001,7 +1033,10 @@ mod tests {
         };
         let backup = tmp.path().join("dream-x.log.1");
         fs::write(&backup, "previous").unwrap();
-        tick.log("x").unwrap().set_len(LOG_LIMIT + 1).unwrap();
+        File::create(tmp.path().join("dream-x.log"))
+            .unwrap()
+            .set_len(LOG_LIMIT + 1)
+            .unwrap();
         assert_eq!(tick.log("x").unwrap().metadata().unwrap().len(), 0);
         assert_eq!(fs::metadata(backup).unwrap().len(), LOG_LIMIT + 1);
     }
