@@ -199,7 +199,7 @@ struct LastRun {
 }
 
 impl LastRun {
-    fn summary(&self) -> String {
+    fn summary(&self, with_age: bool) -> String {
         use pond::output::{paint, red};
         match (&self.outcome, self.last_finished_at) {
             (Some(outcome), Some(finish)) => {
@@ -212,7 +212,12 @@ impl LastRun {
                 } else {
                     format!("{}: {outcome}", paint("FAILED", red()))
                 };
-                format!("{} ago - {label} in {elapsed}", crate::ago(finish))
+                let result = format!("{label} in {elapsed}");
+                if with_age {
+                    format!("{} ago - {result}", crate::ago(finish))
+                } else {
+                    result
+                }
             }
             _ => "started, not finished".into(),
         }
@@ -439,7 +444,7 @@ impl Tick<'_> {
         if !due(&cron, &record, now.with_timezone(&Local))? {
             return Ok(Run::NotDue);
         }
-        let log = self.log(key)?;
+        let log = self.rotate_and_open_log(key)?;
         let mut supervisor = std::process::Command::new(std::env::current_exe()?);
         supervisor
             .arg("--state-dir")
@@ -530,7 +535,13 @@ impl Tick<'_> {
         let path = state_path(self.dir, key);
         syncstate::write_json_atomic(self.dir, &path, &record)?;
         let started = Instant::now();
-        let outcome = match self.spawn(key, job, now) {
+        // The tick already rotated the log and redirected the claimed supervisor to it.
+        let log = if claim.is_some() {
+            Self::open_log(&log_path(self.dir, key))
+        } else {
+            self.rotate_and_open_log(key)
+        };
+        let outcome = match log.and_then(|log| self.spawn(key, job, now, log)) {
             Ok(child) => wait_for_child(child, RUN_LIMIT, interrupted)
                 .await
                 .unwrap_or_else(|error| Outcome::SupervisionFailed {
@@ -554,7 +565,7 @@ impl Tick<'_> {
         }))
     }
 
-    fn log(&self, key: &str) -> Result<File> {
+    fn rotate_and_open_log(&self, key: &str) -> Result<File> {
         let path = log_path(self.dir, key);
         match fs::metadata(&path) {
             Ok(meta) if meta.len() > LOG_LIMIT => {
@@ -566,12 +577,16 @@ impl Tick<'_> {
             }
             _ => {}
         }
+        Self::open_log(&path)
+    }
+
+    fn open_log(path: &Path) -> Result<File> {
         let mut options = File::options();
         options.create(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         options
-            .open(&path)
+            .open(path)
             .with_context(|| format!("check write access to {}", path.display()))
     }
 
@@ -580,8 +595,8 @@ impl Tick<'_> {
         key: &str,
         job: &DreamConfig,
         now: DateTime<Utc>,
+        mut log: File,
     ) -> Result<tokio::process::Child> {
-        let mut log = self.log(key)?;
         if log.metadata()?.len() > 0 {
             // The previous command may have ended without a newline.
             writeln!(log)?;
@@ -637,7 +652,7 @@ impl Run {
             Self::Dispatched => "dispatched".into(),
             Self::StillRunning => "still running".into(),
             Self::NotDue => "not due".into(),
-            Self::Finished(run) => run.summary(),
+            Self::Finished(run) => run.summary(false),
             Self::Error { error } => error.clone(),
         }
     }
@@ -676,17 +691,14 @@ impl Listing {
         match self.activity {
             Some(Activity::Running) => "running".into(),
             Some(Activity::Abandoned) => "abandoned".into(),
-            Some(Activity::Dispatched) => format!(
-                "dispatched, never started (see {})",
-                self.log
-                    .as_deref()
-                    .unwrap_or(Path::new("dream log"))
-                    .display()
-            ),
+            Some(Activity::Dispatched) => match self.log.as_deref().filter(|path| path.is_file()) {
+                Some(path) => format!("dispatched, never started (see {})", path.display()),
+                None => "dispatched, never started".into(),
+            },
             None => self
                 .last_run
                 .as_ref()
-                .map(LastRun::summary)
+                .map(|run| run.summary(true))
                 .unwrap_or_else(|| "never run".into()),
         }
     }
@@ -857,7 +869,6 @@ pub(crate) async fn dispatch(
         .map(|url| url.connection_url());
     let foreground = wanted.is_some() && claimed_at.is_none();
     let mut runs = BTreeMap::new();
-    let mut ok = true;
     for (key, value) in &config.dreams {
         if wanted.as_ref().is_some_and(|wanted| wanted != key) {
             continue;
@@ -883,27 +894,42 @@ pub(crate) async fn dispatch(
         let run = result.unwrap_or_else(|e| Run::Error {
             error: format!("{e:#}"),
         });
+        runs.insert(key, run);
+    }
+
+    let mut ok = true;
+    for (key, run) in &runs {
         if run.failed(foreground) {
             ok = false;
             let log = (!matches!(run, Run::Error { .. })).then(|| log_path(&dir, key));
-            crate::output_err(&format!(
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "{key}: {}; {}",
                 run.summary(),
                 failure_hint(log.as_deref())
-            ))?;
+            );
         }
-        runs.insert(key, run);
     }
+    // After a dream failure, output errors are dropped so the exit status keeps that failure;
+    // otherwise a broken pipe ends the command successfully, as for any other output.
+    let write_result = |line: &str| {
+        if ok {
+            output(line)
+        } else {
+            let _ = writeln!(std::io::stdout().lock(), "{line}");
+            Ok(())
+        }
+    };
     match format {
         OutputFormat::Json => {
-            output(&serde_json::to_string_pretty(
+            write_result(&serde_json::to_string_pretty(
                 &serde_json::json!({"dreams": runs}),
             )?)?;
         }
         OutputFormat::Text => {
             for (key, run) in runs {
                 if !run.failed(foreground) && (wanted.is_some() || matches!(run, Run::Dispatched)) {
-                    output(&format!("{key}: {}", run.summary()))?;
+                    write_result(&format!("{key}: {}", run.summary()))?;
                 }
             }
         }
@@ -1090,6 +1116,44 @@ mod tests {
         drop(duplicate);
     }
 
+    #[tokio::test]
+    async fn claimed_run_keeps_the_log_opened_by_the_tick() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let tick = Tick {
+            dir,
+            config: dir,
+            storage: "local",
+        };
+        let claim = Utc::now();
+        let mut record = Record::new(claim);
+        record.last_dispatched_at = Some(claim);
+        syncstate::write_json_atomic(dir, &state_path(dir, "test"), &record).unwrap();
+        let log = tick.rotate_and_open_log("test").unwrap();
+        File::options()
+            .write(true)
+            .open(log_path(dir, "test"))
+            .unwrap()
+            .set_len(LOG_LIMIT + 1)
+            .unwrap();
+        let job = DreamConfig {
+            schedule: "* * * * *".into(),
+            command: "missing".into(),
+            name: None,
+            description: None,
+        };
+        let run = tick.run_one("test", &job, Some(claim)).await.unwrap();
+        assert!(matches!(
+            run,
+            Run::Finished(LastRun {
+                outcome: Some(Outcome::FailedToStart { .. }),
+                ..
+            })
+        ));
+        assert!(log.metadata().unwrap().len() > LOG_LIMIT + 1);
+        assert!(!dir.join("dream-test.log.1").exists());
+    }
+
     #[test]
     fn oversized_log_replaces_one_backup() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1104,7 +1168,8 @@ mod tests {
             .unwrap()
             .set_len(LOG_LIMIT + 1)
             .unwrap();
-        assert_eq!(tick.log("x").unwrap().metadata().unwrap().len(), 0);
+        let log = tick.rotate_and_open_log("x").unwrap();
+        assert_eq!(log.metadata().unwrap().len(), 0);
         assert_eq!(fs::metadata(backup).unwrap().len(), LOG_LIMIT + 1);
     }
 

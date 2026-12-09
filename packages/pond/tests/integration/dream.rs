@@ -221,7 +221,7 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
     assert!(
         text.lines().any(|line| {
             line.contains("failure:")
-                && line.contains("FAILED: exit 13")
+                && line.contains(" ago - FAILED: exit 13")
                 && line.contains("pond dream list")
                 && line.contains(failure_log.to_str().unwrap())
         }),
@@ -259,15 +259,31 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             "{expected}"
         );
     }
+    let listed = dream().arg("list").output().unwrap();
+    assert!(
+        String::from_utf8(listed.stdout)
+            .unwrap()
+            .contains(" ago - ok in ")
+    );
+    let success = dream().args(["run", "success"]).output().unwrap();
+    assert!(success.status.success());
+    assert!(
+        String::from_utf8(success.stdout)
+            .unwrap()
+            .starts_with("success: ok in ")
+    );
     let failed = dream().args(["run", "failure"]).output().unwrap();
     assert_eq!(failed.status.code(), Some(1));
     assert!(failed.stdout.is_empty());
     let stderr = String::from_utf8(failed.stderr).unwrap();
     assert_eq!(stderr.matches("failure:").count(), 1, "{stderr}");
-    assert!(stderr.lines().any(|line| line.starts_with("failure:")
-        && line.contains("FAILED: exit 13")
-        && line.contains("pond dream list")
-        && line.contains(failure_log.to_str().unwrap())));
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("failure: FAILED: exit 13 in ")
+                && line.contains("pond dream list")
+                && line.contains(failure_log.to_str().unwrap()))
+    );
     assert!(stderr.contains("one or more dreams did not complete"));
     fs::write(
         &file,
@@ -310,6 +326,81 @@ fn binary_runs_operator_executable_and_records_each_outcome() {
             .unwrap()
             .contains("broken")
     );
+}
+
+#[test]
+fn broken_tick_output_preserves_failure_and_later_dispatch() {
+    use std::process::Stdio;
+
+    let closed_pipe = || {
+        let (_, writer) = std::io::pipe().unwrap();
+        Stdio::from(writer)
+    };
+    let read_only = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    for (format, stdout, stderr) in [
+        ("text", Stdio::piped(), closed_pipe()),
+        ("json", closed_pipe(), Stdio::piped()),
+        ("text", Stdio::piped(), Stdio::from(read_only)),
+    ] {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        let config = dir.join("config.toml");
+        let state = if cfg!(windows) {
+            dir.join("state")
+        } else {
+            dir.join("state/pond")
+        };
+        fs::create_dir_all(&state).unwrap();
+        let record = state.join("dream-later.json");
+        fs::write(&record, r#"{"first_seen_at":"2020-01-01T00:00:00Z"}"#).unwrap();
+        fs::write(
+            &config,
+            format!(
+                "[dreams.bad]\nschedule='invalid'\ncommand='missing'\n[dreams.later]\nschedule='* * * * *'\ncommand='{}'",
+                crate::support::pond_bin().display()
+            ),
+        ).unwrap();
+        let out = sandboxed_pond(&temp)
+            .arg("--config-file")
+            .arg(&config)
+            .args(["dream", "run", "--format", format])
+            .stdout(stdout)
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        if format == "text" {
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(stdout.contains("later: dispatched"), "{stdout}");
+        } else {
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(stderr.matches("bad:").count(), 1, "{stderr}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            if state["last_finished_at"].is_string() {
+                assert!(state["outcome"].is_object());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "later dream did not finish: {state}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let temp = tempdir().unwrap();
+    let config = temp.path().join("config.toml");
+    fs::write(&config, "[dreams\n").unwrap();
+    let out = sandboxed_pond(&temp)
+        .arg("--config-file")
+        .arg(&config)
+        .args(["dream", "run", "--format", "json"])
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
 }
 
 #[test]
@@ -408,7 +499,13 @@ schedule = "* * * * *"
     for args in [vec!["dream", "list"], vec!["status"]] {
         let text = invoke(&args, true);
         assert!(text.contains("dispatched, never started"));
-        assert!(text.contains("dream-claimed.log"));
+        assert!(!text.contains("dream-claimed.log"), "{text}");
+        let log = state.join("dream-claimed.log");
+        fs::write(&log, "").unwrap();
+        let text = invoke(&args, true);
+        assert!(text.contains("dispatched, never started"), "{text}");
+        assert!(text.contains("dream-claimed.log"), "{text}");
+        fs::remove_file(log).unwrap();
         let mut args = args;
         args.extend(["--format", "json"]);
         let doc: Value = serde_json::from_str(&invoke(&args, true)).unwrap();
