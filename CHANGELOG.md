@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.22.1](https://github.com/tenequm/pond/compare/v0.22.0...v0.22.1) - 2026-12-10
+
+### <!-- 2 -->🐛 Bug Fixes
+- **dream:** keep failed ticks failing and each run in one log ([#398](https://github.com/tenequm/pond/pull/398)) ([ffdb046](https://github.com/tenequm/pond/commit/ffdb0467da64a4337c663ab4cc75a982f866df8e))
+  `pond dream run` now exits non-zero after a failed dream even when its
+  output pipe is closed, a foreground run prints its result without "ago",
+  and a run's own lines stay in the log its command writes to.
+
+**Full Changelog**: https://github.com/tenequm/pond/compare/v0.22.0...v0.22.1
+
 ## [0.22.0](https://github.com/tenequm/pond/compare/v0.21.1...v0.22.0) - 2026-12-09
 
 ### <!-- 0 -->🛠 Breaking Changes
