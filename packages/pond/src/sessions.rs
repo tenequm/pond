@@ -35,6 +35,7 @@ use tokio_stream::{Stream, StreamExt};
 use crate::{
     config, embed,
     rowmap::{
+        EXTERNAL_SORT_CHUNK_ROWS, EXTERNAL_SORT_WINDOW_ROWS, ExternalLocatorSort, RowLocator,
         RowMetaBuilder, RowMetaEntry, RowMetaMap, RowMetaRef, RowMetaSet, UnorderedRows,
         discover_chain,
     },
@@ -2267,10 +2268,9 @@ impl Store {
                 let path = RowMetaMap::path_for(cache_dir, store_key, version);
                 // Streamed straight into the segment; only a store with no
                 // fragment order that yields ascending row ids falls back to
-                // collecting the corpus first.
+                // sorting row locators on disk first.
                 if !self.build_rowmap_from_scan(&path, version).await? {
-                    let entries = self.collect_row_metas().await?;
-                    RowMetaMap::build(&path, version, entries)?;
+                    self.build_rowmap_from_external_sort(&path, version).await?;
                 }
                 version
             }
@@ -2323,7 +2323,14 @@ impl Store {
     /// swallowed: on Windows this fails outright while any process holds the
     /// file mapped, and the leaked segment would otherwise be invisible.
     fn reclaim(path: &Path) {
-        if let Err(error) = std::fs::remove_file(path) {
+        // A killed external sort leaves its spill runs in a directory.
+        let is_dir = path.symlink_metadata().is_ok_and(|meta| meta.is_dir());
+        let removed = if is_dir {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        };
+        if let Err(error) = removed {
             tracing::debug!(
                 %error,
                 path = %path.display(),
@@ -2762,7 +2769,7 @@ impl Store {
             crate::rowmap::note_rowmap_scan_fallback();
             tracing::warn!(
                 store = %self.handle.location(),
-                "no fragment order yields ascending row ids; rebuilding the row meta map from a sorted collect"
+                "no fragment order yields ascending row ids; rebuilding the row meta map with an external sort"
             );
             return Ok(false);
         };
@@ -2790,7 +2797,7 @@ impl Store {
                                 crate::rowmap::note_rowmap_scan_fallback();
                                 tracing::warn!(
                                     %unordered,
-                                    "row meta scan went backwards despite an ascending fragment plan; rebuilding from a sorted collect"
+                                    "row meta scan went backwards despite an ascending fragment plan; rebuilding with an external sort"
                                 );
                                 Ok(false)
                             }
@@ -2802,6 +2809,121 @@ impl Store {
         }
         builder.finish()?;
         Ok(true)
+    }
+
+    /// Bounded-memory fallback for [`Self::build_rowmap_from_scan`] when no
+    /// fragment order yields strictly ascending `row_id`s.
+    ///
+    /// Pass 1 reads only fragment row-id sequences and deletion vectors
+    /// (zero data pages) and sorts 16-byte [`RowLocator`]s via
+    /// [`ExternalLocatorSort`] (`1M`-row chunks = `16 MB`, spilling into an
+    /// RAII temp dir next to `path` only when the store exceeds one chunk).
+    /// Pass 2 hydrates sorted windows of `65_536` rows at a time via
+    /// `FileFragment::take` grouped by fragment and feeds borrowed
+    /// [`RowMetaRef`]s straight into [`RowMetaBuilder`].
+    async fn build_rowmap_from_external_sort(&self, path: &Path, version: u64) -> Result<()> {
+        self.build_rowmap_from_external_sort_with_params(
+            path,
+            version,
+            EXTERNAL_SORT_CHUNK_ROWS,
+            EXTERNAL_SORT_WINDOW_ROWS,
+        )
+        .await
+    }
+
+    async fn build_rowmap_from_external_sort_with_params(
+        &self,
+        path: &Path,
+        version: u64,
+        chunk_rows: usize,
+        window_rows: usize,
+    ) -> Result<()> {
+        let dataset = self.handle.dataset(Table::Messages).await?;
+        let mut sorter = ExternalLocatorSort::with_chunk_rows(path, chunk_rows);
+        let mut fragments_by_id = HashMap::new();
+
+        for fragment in dataset.get_fragments() {
+            let frag_id = u32::try_from(fragment.id()).context("fragment id overflow")?;
+            let sequence = load_row_id_sequence(&dataset, fragment.metadata()).await?;
+            let deleted = fragment.get_deletion_vector().await?;
+            let mut has_live = false;
+            for locator in live_row_locators(frag_id, sequence.iter(), |offset| {
+                deleted
+                    .as_ref()
+                    .is_some_and(|deleted| deleted.contains(offset))
+            }) {
+                sorter.push(locator?)?;
+                has_live = true;
+            }
+            if has_live {
+                fragments_by_id.insert(frag_id, fragment);
+            }
+        }
+
+        let total_rows = sorter.total_rows();
+        let mut stream = sorter.finish()?;
+        let mut builder = RowMetaBuilder::new(path, version, total_rows)?;
+        if total_rows > 0 {
+            let projection = dataset.schema().project(&Self::ROW_META_COLUMNS)?;
+            let mut window = Vec::with_capacity(window_rows.min(total_rows));
+            let mut by_frag: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+            let mut slots: Vec<(u32, u32)> = Vec::new();
+
+            while stream.next_window(&mut window, window_rows)? > 0 {
+                by_frag.clear();
+                for (pos, loc) in window.iter().enumerate() {
+                    by_frag
+                        .entry(loc.frag_id)
+                        .or_default()
+                        .push((pos, loc.live_row));
+                }
+
+                slots.clear();
+                slots.resize(window.len(), (0, 0));
+                let mut batches = Vec::with_capacity(by_frag.len());
+
+                for (frag_id, pairs) in by_frag.iter_mut() {
+                    // Sort live offsets ascending per fragment for sequential I/O.
+                    pairs.sort_unstable_by_key(|&(_, off)| off);
+                    let offsets: Vec<u32> = pairs.iter().map(|&(_, off)| off).collect();
+                    let fragment = fragments_by_id.get(frag_id).with_context(|| {
+                        format!("missing fragment {frag_id} during rowmap take")
+                    })?;
+                    let batch = fragment.take(&offsets, &projection).await?;
+                    anyhow::ensure!(
+                        batch.num_rows() == offsets.len(),
+                        "fragment {frag_id} take returned {} rows for {} offsets",
+                        batch.num_rows(),
+                        offsets.len(),
+                    );
+                    let batch_idx = u32::try_from(batches.len()).context("batch index overflow")?;
+                    for (local_row, &(window_pos, _)) in pairs.iter().enumerate() {
+                        slots[window_pos] = (
+                            batch_idx,
+                            u32::try_from(local_row).context("local row overflow")?,
+                        );
+                    }
+                    batches.push(batch);
+                }
+
+                let cols: Vec<RowMetaColumns<'_>> = batches
+                    .iter()
+                    .map(RowMetaColumns::new_without_row_id)
+                    .collect::<Result<_>>()?;
+                for (pos, loc) in window.iter().enumerate() {
+                    let (batch_idx, local_row) = slots[pos];
+                    builder.push(
+                        cols[batch_idx as usize].row_with_id(local_row as usize, loc.row_id)?,
+                    )?;
+                }
+            }
+        }
+
+        // Drop the merge stream (and any RAII spill directory) before
+        // publishing the final segment to keep peak disk usage minimal.
+        drop(stream);
+        builder.finish()?;
+        Ok(())
     }
 
     /// `messages` fragments ordered so that scanning them in sequence yields
@@ -6509,7 +6631,7 @@ impl crate::adapter::SkipOracle for RowmapOracle {
 /// build looks these up for every row in the store. Rows are handed to the
 /// encoder as borrows into the batch, so the pass allocates nothing per row.
 struct RowMetaColumns<'a> {
-    row_ids: &'a UInt64Array,
+    row_ids: Option<&'a UInt64Array>,
     session_id: &'a StringArray,
     message_id: &'a StringArray,
     role: &'a StringArray,
@@ -6521,8 +6643,14 @@ struct RowMetaColumns<'a> {
 
 impl<'a> RowMetaColumns<'a> {
     fn new(batch: &'a RecordBatch) -> Result<Self> {
+        let mut cols = Self::new_without_row_id(batch)?;
+        cols.row_ids = Some(uint64(batch, "_rowid")?);
+        Ok(cols)
+    }
+
+    fn new_without_row_id(batch: &'a RecordBatch) -> Result<Self> {
         Ok(Self {
-            row_ids: uint64(batch, "_rowid")?,
+            row_ids: None,
             session_id: string_column(batch, "session_id")?,
             message_id: string_column(batch, "id")?,
             role: string_column(batch, "role")?,
@@ -6539,8 +6667,16 @@ impl<'a> RowMetaColumns<'a> {
     }
 
     fn row(&self, row: usize) -> Result<RowMetaRef<'a>> {
+        let row_id = self
+            .row_ids
+            .context("RowMetaColumns missing _rowid column")?
+            .value(row);
+        self.row_with_id(row, row_id)
+    }
+
+    fn row_with_id(&self, row: usize, row_id: u64) -> Result<RowMetaRef<'a>> {
         Ok(RowMetaRef {
-            row_id: self.row_ids.value(row),
+            row_id,
             session_id: required_str(self.session_id, row, "session_id")?,
             message_id: required_str(self.message_id, row, "message id")?,
             role: required_str(self.role, row, "role")?,
@@ -6706,6 +6842,35 @@ fn uint64<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a UInt64Array> {
         .as_any()
         .downcast_ref::<UInt64Array>()
         .with_context(|| format!("column {name} is not UInt64"))
+}
+
+/// Locators for one fragment's live rows, given its row ids in physical order.
+///
+/// `FileFragment::take` skips deleted rows itself, so it wants the position
+/// among live rows. The physical offset would read past the fragment, or
+/// silently hydrate a row id from some other row.
+fn live_row_locators(
+    frag_id: u32,
+    row_ids: impl Iterator<Item = u64>,
+    is_deleted: impl Fn(u32) -> bool,
+) -> impl Iterator<Item = Result<RowLocator>> {
+    let mut live_row = 0u32;
+    row_ids.enumerate().filter_map(move |(offset, row_id)| {
+        let offset = match u32::try_from(offset).context("fragment row offset overflow") {
+            Ok(offset) => offset,
+            Err(error) => return Some(Err(error)),
+        };
+        if is_deleted(offset) {
+            return None;
+        }
+        let locator = RowLocator {
+            row_id,
+            frag_id,
+            live_row,
+        };
+        live_row += 1;
+        Some(Ok(locator))
+    })
 }
 
 pub(crate) fn string(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<String>> {
@@ -10210,6 +10375,146 @@ mod tests {
             "one fragment holding descending row ids cannot be reordered",
         );
         assert!(crate::rowmap::rowmap_scan_fallbacks() > before);
+        Ok(())
+    }
+
+    /// A build killed mid-sort leaves its spill directory behind; the sweep under
+    /// the next build's lock removes it whole, and only for its own store.
+    #[test]
+    fn orphan_sweep_removes_a_killed_sorts_spill_directory() -> anyhow::Result<()> {
+        let cache = TempDir::new()?;
+        let ours = cache.path().join("rowmetamap-aaaa-v3.tmp-sort-x1");
+        let theirs = cache.path().join("rowmetamap-bbbb-v3.tmp-sort-x2");
+        for dir in [&ours, &theirs] {
+            std::fs::create_dir(dir)?;
+            std::fs::write(dir.join("run-000000.bin"), [0u8; 16])?;
+        }
+        Store::sweep_orphan_temps(cache.path(), "aaaa");
+        assert!(!ours.exists());
+        assert!(theirs.exists());
+        Ok(())
+    }
+
+    /// Exercise all three disordered triggers (reversed/interleaved fragments,
+    /// backwards row ids mid-fragment, and a single compacted backwards
+    /// fragment) through `build_rowmap_from_external_sort` and assert exact
+    /// byte-for-byte parity with `RowMetaMap::build(collect_row_metas)` plus
+    /// zero leftover `*.tmp-sort-*` temp directories.
+    #[tokio::test]
+    async fn external_sort_covers_all_three_disordered_triggers_with_byte_parity()
+    -> anyhow::Result<()> {
+        // Trigger 1 & 2: interleaved + backwards mid-fragment via scattered merge_update.
+        let temp = TempDir::new()?;
+        let store = Store::open_local(temp.path()).await?;
+        let mut keys = Vec::new();
+        for tag in ["a", "b", "c", "d"] {
+            keys.extend(ingest_extra_fragment(&store, tag, 6).await?);
+        }
+        let mut scattered = embedded(&keys[0..3]);
+        scattered.extend(embedded(&keys[12..15]));
+        scattered.extend(embedded(&keys[18..21]));
+        store.write_embeddings(&scattered).await?;
+
+        let out = temp.path().join("out-interleaved");
+        std::fs::create_dir_all(&out)?;
+        assert!(
+            !store
+                .build_rowmap_from_scan(&out.join("scan.rmm"), 1)
+                .await?
+        );
+
+        let baseline = out.join("baseline.rmm");
+        let external = out.join("external.rmm");
+        let entries = store.collect_row_metas().await?;
+        RowMetaMap::build(&baseline, 1, entries)?;
+        // Small chunk/window sizes force multi-run disk spill + multi-window take.
+        store
+            .build_rowmap_from_external_sort_with_params(&external, 1, 7, 5)
+            .await?;
+        assert_eq!(
+            std::fs::read(&baseline)?,
+            std::fs::read(&external)?,
+            "interleaved external sort must match RowMetaMap::build byte-for-byte",
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&out)?
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leaked sort temp dirs: {leftovers:?}");
+
+        // Trigger 3: single backwards compacted fragment.
+        store
+            .optimize_indices(None, &MaintenancePolicy::always_compact())
+            .await?;
+        let dataset = store.handle.dataset(Table::Messages).await?;
+        assert_eq!(dataset.get_fragments().len(), 1);
+
+        let out_compact = temp.path().join("out-compacted");
+        std::fs::create_dir_all(&out_compact)?;
+        assert!(
+            !store
+                .build_rowmap_from_scan(&out_compact.join("scan.rmm"), 2)
+                .await?
+        );
+        let baseline_c = out_compact.join("baseline.rmm");
+        let external_c = out_compact.join("external.rmm");
+        let entries_c = store.collect_row_metas().await?;
+        RowMetaMap::build(&baseline_c, 2, entries_c)?;
+        store
+            .build_rowmap_from_external_sort_with_params(&external_c, 2, 7, 5)
+            .await?;
+        assert_eq!(
+            std::fs::read(&baseline_c)?,
+            std::fs::read(&external_c)?,
+            "compacted single-fragment external sort must match RowMetaMap::build byte-for-byte",
+        );
+        Ok(())
+    }
+
+    /// With the physical offset, the third row would be taken at 2: in range,
+    /// so nothing fails, but it is the fourth row's content.
+    #[tokio::test]
+    async fn locators_take_their_own_row_behind_a_deleted_one() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let store = Store::open_local(temp.path()).await?;
+        ingest_extra_fragment(&store, "a", 4).await?;
+        let mut dataset = store.handle.dataset(Table::Messages).await?;
+        dataset.delete("id = 'msg-a-1'").await?;
+
+        let mut scanner = dataset.scan();
+        scanner.with_row_id().project(&["id"])?;
+        let scanned = scanner.try_into_batch().await?;
+        let row_ids = uint64(&scanned, "_rowid")?;
+        let mut expected = HashMap::new();
+        for row in 0..scanned.num_rows() {
+            expected.insert(row_ids.value(row), string(&scanned, "id", row)?);
+        }
+        assert_eq!(expected.len(), 3);
+
+        let fragments = dataset.get_fragments();
+        assert_eq!(fragments.len(), 1);
+        let fragment = &fragments[0];
+        let sequence = load_row_id_sequence(&dataset, fragment.metadata()).await?;
+        let deleted = fragment
+            .get_deletion_vector()
+            .await?
+            .context("the delete must leave a deletion vector")?;
+        let locators = live_row_locators(0, sequence.iter(), |offset| deleted.contains(offset))
+            .collect::<Result<Vec<_>>>()?;
+        let live_rows: Vec<u32> = locators.iter().map(|locator| locator.live_row).collect();
+        assert_eq!(live_rows, [0, 1, 2]);
+
+        let projection = dataset.schema().project(&["id"])?;
+        for locator in &locators {
+            let taken = fragment.take(&[locator.live_row], &projection).await?;
+            assert_eq!(
+                Some(&string(&taken, "id", 0)?),
+                expected.get(&locator.row_id),
+                "row id {} hydrated from another row",
+                locator.row_id,
+            );
+        }
         Ok(())
     }
 
