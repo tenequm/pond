@@ -3995,7 +3995,12 @@ impl Store {
         session_id: &str,
         message_ids: &[String],
     ) -> Result<BTreeMap<(String, String), Vec<Part>>> {
-        self.scan_parts(session_id, message_ids, None).await
+        self.scan_parts(
+            Predicate::Eq("session_id", session_id.into()),
+            message_ids,
+            None,
+        )
+        .await
     }
 
     /// Only the parts that yield a [`PartSummary`] ([`SUMMARY_PART_TYPES`]),
@@ -4007,23 +4012,49 @@ impl Store {
         session_id: &str,
         message_ids: &[String],
     ) -> Result<BTreeMap<(String, String), Vec<Part>>> {
-        self.scan_parts(session_id, message_ids, Some(SUMMARY_PART_TYPES))
-            .await
+        self.scan_parts(
+            Predicate::Eq("session_id", session_id.into()),
+            message_ids,
+            Some(SUMMARY_PART_TYPES),
+        )
+        .await
+    }
+
+    /// [`Self::summary_parts_for_messages`] for several sessions in one scan:
+    /// one round trip to a remote store, however many sessions a search hits.
+    pub async fn summary_parts_for_sessions(
+        &self,
+        ids_by_session: &BTreeMap<String, Vec<String>>,
+    ) -> Result<BTreeMap<(String, String), Vec<Part>>> {
+        let session_ids: Vec<String> = ids_by_session.keys().cloned().collect();
+        let message_ids: Vec<String> = ids_by_session.values().flatten().cloned().collect();
+        let mut parts = self
+            .scan_parts(
+                in_predicate("session_id", &session_ids),
+                &message_ids,
+                Some(SUMMARY_PART_TYPES),
+            )
+            .await?;
+        // Message ids are only unique within a session, so the two lists can
+        // also match a pair nobody asked for.
+        parts.retain(|(session_id, message_id), _| {
+            ids_by_session
+                .get(session_id)
+                .is_some_and(|ids| ids.contains(message_id))
+        });
+        Ok(parts)
     }
 
     async fn scan_parts(
         &self,
-        session_id: &str,
+        sessions: Predicate,
         message_ids: &[String],
         part_types: Option<&[&str]>,
     ) -> Result<BTreeMap<(String, String), Vec<Part>>> {
         if message_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let mut clauses = vec![
-            Predicate::Eq("session_id", session_id.into()),
-            in_predicate("message_id", message_ids),
-        ];
+        let mut clauses = vec![sessions, in_predicate("message_id", message_ids)];
         if let Some(types) = part_types {
             clauses.push(Predicate::In(
                 "type",
@@ -10855,6 +10886,67 @@ mod tests {
             .map(|(_, id)| id.as_str())
             .collect();
         assert_eq!(oldest, ["s0-m0", "s0-m2", "s0-m3"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn summary_parts_for_sessions_equals_one_call_per_session() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let store = Store::open_local(temp.path()).await?;
+
+        // Every session reuses the same message ids; parts arrive out of order.
+        let mut events = Vec::new();
+        for session_id in ["sess-a", "sess-b", "sess-c"] {
+            events.push(IngestEvent::Session(synthetic_session(session_id)));
+            for message_id in ["m-1", "m-2"] {
+                events.push(IngestEvent::Message(Message::User {
+                    id: message_id.to_owned(),
+                    session_id: session_id.to_owned(),
+                    timestamp: Utc::now(),
+                    options: ProviderOptions::new(),
+                }));
+                for ordinal in [1, 0] {
+                    let id = format!("{message_id}-p{ordinal}");
+                    events.push(IngestEvent::Part(Part {
+                        session_id: session_id.to_owned(),
+                        id: id.clone(),
+                        message_id: message_id.to_owned(),
+                        ordinal,
+                        provenance: crate::wire::Provenance::Conversational,
+                        options: ProviderOptions::new(),
+                        kind: PartKind::ToolCall {
+                            call_id: Some(Extracted::from_test_value(id)),
+                            name: Some(Extracted::from_test_value("read".to_owned())),
+                            params: json!({}),
+                            provider_executed: false,
+                        },
+                    }));
+                }
+            }
+        }
+        ingest_events(&store, events).await?;
+
+        let wanted = BTreeMap::from([
+            ("sess-a".to_owned(), vec!["m-1".to_owned()]),
+            ("sess-b".to_owned(), vec!["m-2".to_owned()]),
+        ]);
+        let mut expected = BTreeMap::new();
+        for (session_id, message_ids) in &wanted {
+            expected.extend(
+                store
+                    .summary_parts_for_messages(session_id, message_ids)
+                    .await?,
+            );
+        }
+        // Two keys only: not `(sess-a, m-2)`, `(sess-b, m-1)` or anything of `sess-c`.
+        assert_eq!(expected.len(), 2);
+        assert_eq!(store.summary_parts_for_sessions(&wanted).await?, expected);
+        assert!(
+            store
+                .summary_parts_for_sessions(&BTreeMap::new())
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }
