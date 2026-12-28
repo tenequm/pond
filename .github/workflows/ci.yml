@@ -411,8 +411,8 @@ jobs:
       # still exits 0 then. The R2 credentials enter here rather than at job
       # level, so checkout and the toolchain downloads never see them.
       #
-      # Skipped by event, not by testing for an empty secret: a lost secret must
-      # still fail a trusted run, not quietly turn it cold.
+      # Skipped by event, not by testing for an empty secret: a trusted run that
+      # lost its secret would then skip kache and its diagnostics unnoticed.
       - &kache-start
         name: Start kache
         id: kache
