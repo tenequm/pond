@@ -1,4 +1,4 @@
-version: 3
+version: 4
 skills:
   ./skills::pond-add-adapter:
     destination: .claude/skills/pond-add-adapter,.agents/skills/pond-add-adapter

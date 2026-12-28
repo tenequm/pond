@@ -64,10 +64,9 @@ jobs:
     # cargo registry, target/ and proto's tool tree stay on the /ci-cache PVC.
     # Both persist across the ephemeral pods.
     # Fork PRs run hosted instead: those volumes are writable and shared with
-    # the release jobs, so untrusted code must never touch them. Same test as
-    # build-and-test-windows, inverted; a PR whose head repo is gone also lands
-    # hosted. A hosted run is always cold (the Windows leg measured 76 min
-    # cold), hence its longer timeout.
+    # the release jobs, so untrusted code must never touch them. A PR whose head
+    # repo is gone also lands hosted. A hosted run is always cold (the Windows
+    # leg measured 76 min cold), hence its longer timeout.
     runs-on: >-
       ${{ github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name != github.repository &&
@@ -269,14 +268,15 @@ jobs:
   # The gate: the full suite, natively. Every main push runs it before anything
   # ships (dist-build-windows, and through it publish-release, needs it); a PR
   # runs it only when labelled `windows`, since most diffs carry no
-  # Windows-specific risk and the leg costs ~20 min of a hosted runner. Never on
-  # fork PRs: they get no secrets, so kache has no S3 credentials.
+  # Windows-specific risk and the leg costs ~20 min of a hosted runner. A
+  # labelled fork PR gets no secrets, so it skips both kache steps and compiles
+  # everything (76-90 min). Never switch it to pull_request_target for the
+  # cache: that hands the R2 keys to the fork's code.
   build-and-test-windows:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
        contains(github.event.pull_request.labels.*.name, 'windows'))
     runs-on: windows-2025
     # No `needs:` - a root, starting at t=0 alongside the Linux jobs.
@@ -410,8 +410,15 @@ jobs:
       # config that did not load run every rustc local-only, since `kache stats`
       # still exits 0 then. The R2 credentials enter here rather than at job
       # level, so checkout and the toolchain downloads never see them.
+      #
+      # Skipped by event, not by testing for an empty secret: a lost secret must
+      # still fail a trusted run, not quietly turn it cold.
       - &kache-start
         name: Start kache
+        id: kache
+        if: >-
+          github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository
         shell: pwsh
         env:
           KACHE_RELEASE: 1.1.1
@@ -485,7 +492,7 @@ jobs:
       # `exit $LASTEXITCODE` would trip on any non-zero kache exit.
       - &kache-save
         name: Save kache
-        if: always()
+        if: always() && steps.kache.outcome != 'skipped'
         shell: pwsh
         continue-on-error: true
         timeout-minutes: 30
