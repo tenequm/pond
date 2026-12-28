@@ -15,9 +15,9 @@ The most wanted contribution. The full playbook is [`skills/pond-add-adapter/SKI
 
 ## Signed commits
 
-`main` accepts only signed commits, and GitHub checks every commit on the PR branch, so one unsigned commit blocks the merge. Set up [commit signing](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits) before you start. An SSH key works, but add it to GitHub as a **signing key** even if it is already there for authentication.
+`main` accepts only signed commits, and GitHub checks every commit on the PR branch, so one unsigned commit blocks the merge. Set up [commit signing](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification) before you start. An SSH key works, but add it to GitHub as a **signing key** even if it is already there for authentication.
 
-Already pushed unsigned commits? Sign the last `N` with `git rebase --force-rebase -S HEAD~N`, then `git push --force-with-lease`.
+Already pushed unsigned commits? Run `git rebase --force-rebase -S HEAD~N`, with `N` large enough to reach the oldest unsigned one, then `git push --force-with-lease`. If you merged `main` into the branch, run `git rebase --force-rebase -S <upstream>/main` instead, where `<upstream>` is your remote for this repository.
 
 ## Release notes
 
