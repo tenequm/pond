@@ -1421,6 +1421,298 @@ fn read_u32(bytes: &[u8], at: usize) -> Option<usize> {
     Some(u32::from_le_bytes(slice.try_into().ok()?) as usize)
 }
 
+/// Number of [`RowLocator`] entries buffered in memory before sorting and
+/// spilling a run to disk (`1_000_000 * 16 B = 16 MB`). Stores at or below this
+/// threshold sort entirely in memory with zero temp-file I/O.
+pub(crate) const EXTERNAL_SORT_CHUNK_ROWS: usize = 1_000_000;
+
+/// Number of sorted [`RowLocator`] entries hydrated per `take` window during
+/// Pass 2 of the disordered rowmap fallback. Bounds live Arrow batch memory to
+/// a single window regardless of total corpus size.
+pub(crate) const EXTERNAL_SORT_WINDOW_ROWS: usize = 65_536;
+
+/// Buffer size for each spill-run writer and k-way merge reader (`64 KiB`).
+const EXTERNAL_SORT_READ_BUF_BYTES: usize = 64 * 1024;
+
+/// Compact physical locator for one live message row in Lance.
+///
+/// Pass 1 of the disordered rowmap fallback sorts these 16-byte records by
+/// `row_id` instead of materializing full [`RowMetaEntry`] strings, keeping
+/// memory flat even on multi-million-row stores.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub(crate) struct RowLocator {
+    pub row_id: u64,
+    pub frag_id: u32,
+    /// Position among the fragment's live rows (deleted rows not counted), the
+    /// numbering `FileFragment::take` expects.
+    pub live_row: u32,
+}
+
+const _: () = assert!(size_of::<RowLocator>() == 16);
+
+impl RowLocator {
+    #[inline]
+    fn to_le_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..8].copy_from_slice(&self.row_id.to_le_bytes());
+        out[8..12].copy_from_slice(&self.frag_id.to_le_bytes());
+        out[12..16].copy_from_slice(&self.live_row.to_le_bytes());
+        out
+    }
+
+    #[inline]
+    fn from_le_bytes(raw: [u8; 16]) -> Self {
+        let mut row_id = [0u8; 8];
+        let mut frag_id = [0u8; 4];
+        let mut live_row = [0u8; 4];
+        row_id.copy_from_slice(&raw[0..8]);
+        frag_id.copy_from_slice(&raw[8..12]);
+        live_row.copy_from_slice(&raw[12..16]);
+        Self {
+            row_id: u64::from_le_bytes(row_id),
+            frag_id: u32::from_le_bytes(frag_id),
+            live_row: u32::from_le_bytes(live_row),
+        }
+    }
+}
+
+/// Bounded-memory external merge sorter for [`RowLocator`] records.
+///
+/// Accumulates locators in fixed-size chunks (`chunk_rows`), sorting and
+/// spilling each full chunk into an RAII [`tempfile::TempDir`] placed next to
+/// the target `.rmm` file so temp runs stay on the cache filesystem. The
+/// directory is named after the target in the [`is_orphan_temp`] shape, so a
+/// killed build's runs are reclaimed by the next one. When total rows do not
+/// exceed `chunk_rows`, no temp directory is created and sorting completes
+/// purely in memory.
+pub(crate) struct ExternalLocatorSort {
+    target: PathBuf,
+    chunk_rows: usize,
+    buffer: Vec<RowLocator>,
+    spill_dir: Option<tempfile::TempDir>,
+    run_paths: Vec<PathBuf>,
+    total_rows: usize,
+}
+
+impl ExternalLocatorSort {
+    pub(crate) fn with_chunk_rows(target: &Path, chunk_rows: usize) -> Self {
+        Self {
+            target: target.to_path_buf(),
+            chunk_rows: chunk_rows.max(1),
+            buffer: Vec::new(),
+            spill_dir: None,
+            run_paths: Vec::new(),
+            total_rows: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, locator: RowLocator) -> Result<()> {
+        self.buffer.push(locator);
+        self.total_rows += 1;
+        if self.buffer.len() >= self.chunk_rows {
+            self.flush_run()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spilled_runs(&self) -> usize {
+        self.run_paths.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spill_dir_path(&self) -> Option<&Path> {
+        self.spill_dir.as_ref().map(tempfile::TempDir::path)
+    }
+
+    fn flush_run(&mut self) -> Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        self.buffer.sort_unstable_by_key(|loc| loc.row_id);
+        let dir = match &self.spill_dir {
+            Some(dir) => dir,
+            None => {
+                let parent = self.target.parent().unwrap_or_else(|| Path::new("."));
+                let mut prefix = self
+                    .target
+                    .file_stem()
+                    .context("external sort target has no file name")?
+                    .to_os_string();
+                prefix.push(".tmp-sort-");
+                let created = tempfile::Builder::new()
+                    .prefix(&prefix)
+                    .tempdir_in(parent)
+                    .with_context(|| {
+                        format!("create external sort temp dir in {}", parent.display())
+                    })?;
+                self.spill_dir.insert(created)
+            }
+        };
+        let run_path = dir
+            .path()
+            .join(format!("run-{:06}.bin", self.run_paths.len()));
+        let file = File::create(&run_path)
+            .with_context(|| format!("create external sort run {}", run_path.display()))?;
+        let mut writer = BufWriter::with_capacity(EXTERNAL_SORT_READ_BUF_BYTES, file);
+        for loc in &self.buffer {
+            writer.write_all(&loc.to_le_bytes())?;
+        }
+        writer.flush()?;
+        self.run_paths.push(run_path);
+        self.buffer.clear();
+        Ok(())
+    }
+
+    /// Finalize Pass 1 and return a sorted stream of [`RowLocator`]s.
+    ///
+    /// When runs were spilled to disk, the in-memory sort buffer is dropped
+    /// before Pass 2 begins and the spill [`tempfile::TempDir`] is moved into
+    /// the returned [`LocatorStream`] so it is cleaned up automatically on both
+    /// normal completion and early error.
+    pub(crate) fn finish(mut self) -> Result<LocatorStream> {
+        if self.run_paths.is_empty() {
+            self.buffer.sort_unstable_by_key(|loc| loc.row_id);
+            return Ok(LocatorStream::InMemory {
+                iter: self.buffer.into_iter(),
+            });
+        }
+        if !self.buffer.is_empty() {
+            self.flush_run()?;
+        }
+        drop(self.buffer);
+
+        let mut readers = Vec::with_capacity(self.run_paths.len());
+        let mut heap = std::collections::BinaryHeap::with_capacity(self.run_paths.len());
+        for (run_idx, run_path) in self.run_paths.iter().enumerate() {
+            let file = File::open(run_path)
+                .with_context(|| format!("open external sort run {}", run_path.display()))?;
+            let mut reader = BufReader::with_capacity(EXTERNAL_SORT_READ_BUF_BYTES, file);
+            if let Some(first) = read_locator(&mut reader)? {
+                heap.push(std::cmp::Reverse(MergeEntry {
+                    row_id: first.row_id,
+                    run_idx,
+                    locator: first,
+                }));
+            }
+            readers.push(reader);
+        }
+
+        Ok(LocatorStream::Merged {
+            _spill_dir: self.spill_dir,
+            readers,
+            heap,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct MergeEntry {
+    row_id: u64,
+    run_idx: usize,
+    locator: RowLocator,
+}
+
+impl Ord for MergeEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.row_id
+            .cmp(&other.row_id)
+            .then_with(|| self.run_idx.cmp(&other.run_idx))
+    }
+}
+
+impl PartialOrd for MergeEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn read_locator(reader: &mut BufReader<File>) -> Result<Option<RowLocator>> {
+    let mut raw = [0u8; 16];
+    let mut read = 0usize;
+    while read < raw.len() {
+        let n = reader.read(&mut raw[read..])?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(None);
+            }
+            anyhow::bail!("truncated external sort run record ({read} of 16 bytes)");
+        }
+        read += n;
+    }
+    Ok(Some(RowLocator::from_le_bytes(raw)))
+}
+
+/// Ascending `row_id` stream produced by [`ExternalLocatorSort::finish`].
+pub(crate) enum LocatorStream {
+    InMemory {
+        iter: std::vec::IntoIter<RowLocator>,
+    },
+    Merged {
+        _spill_dir: Option<tempfile::TempDir>,
+        readers: Vec<BufReader<File>>,
+        heap: std::collections::BinaryHeap<std::cmp::Reverse<MergeEntry>>,
+    },
+}
+
+impl LocatorStream {
+    /// Fill `out` with up to `max_rows` sorted locators, returning how many
+    /// were read (`0` at EOF).
+    pub(crate) fn next_window(
+        &mut self,
+        out: &mut Vec<RowLocator>,
+        max_rows: usize,
+    ) -> Result<usize> {
+        out.clear();
+        for _ in 0..max_rows {
+            match self.next() {
+                Some(Ok(loc)) => out.push(loc),
+                Some(Err(err)) => return Err(err),
+                None => break,
+            }
+        }
+        Ok(out.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spill_dir_path(&self) -> Option<&Path> {
+        match self {
+            Self::InMemory { .. } => None,
+            Self::Merged { _spill_dir, .. } => _spill_dir.as_ref().map(tempfile::TempDir::path),
+        }
+    }
+}
+
+impl Iterator for LocatorStream {
+    type Item = Result<RowLocator>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::InMemory { iter } => iter.next().map(Ok),
+            Self::Merged { readers, heap, .. } => {
+                let std::cmp::Reverse(entry) = heap.pop()?;
+                match read_locator(&mut readers[entry.run_idx]) {
+                    Ok(Some(next_loc)) => {
+                        heap.push(std::cmp::Reverse(MergeEntry {
+                            row_id: next_loc.row_id,
+                            run_idx: entry.run_idx,
+                            locator: next_loc,
+                        }));
+                        Some(Ok(entry.locator))
+                    }
+                    Ok(None) => Some(Ok(entry.locator)),
+                    Err(err) => Some(Err(err)),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![expect(
@@ -2089,5 +2381,204 @@ mod tests {
         assert!(map.lookup_meta(0, &mut None).is_none());
         assert_eq!(map.lookup_count("anything"), None);
         assert_eq!(map.lookup_max_ts("anything"), None);
+    }
+
+    fn sort_target(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("rowmetamap-sort-v1.rmm")
+    }
+
+    #[test]
+    fn external_locator_sort_in_memory_without_spill() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut sorter = ExternalLocatorSort::with_chunk_rows(&sort_target(&dir), 1024);
+        for i in (0..500u64).rev() {
+            sorter.push(RowLocator {
+                row_id: i * 3 + 1,
+                frag_id: (i % 7) as u32,
+                live_row: (i / 7) as u32,
+            })?;
+        }
+        assert_eq!(sorter.total_rows(), 500);
+        assert_eq!(sorter.spilled_runs(), 0);
+        assert!(sorter.spill_dir_path().is_none());
+
+        let stream = sorter.finish()?;
+        assert!(stream.spill_dir_path().is_none());
+        let sorted: Vec<RowLocator> = stream.collect::<Result<Vec<_>>>()?;
+        assert_eq!(sorted.len(), 500);
+        for (idx, loc) in sorted.iter().enumerate() {
+            assert_eq!(loc.row_id, (idx as u64) * 3 + 1);
+        }
+        // No temp directories left behind in dir.
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn external_locator_sort_multi_run_merge_and_cleanup() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let mut sorter = ExternalLocatorSort::with_chunk_rows(&sort_target(&dir), 257);
+        let n = 3_000u64;
+        // Deterministic pseudo-random permutation covering interleaved fragments
+        // and backwards sequences.
+        let mut ids: Vec<u64> = (0..n).collect();
+        let mut rng = fastrand::Rng::with_seed(0x5eed_cafe_1234);
+        rng.shuffle(&mut ids);
+        for (pos, &row_id) in ids.iter().enumerate() {
+            sorter.push(RowLocator {
+                row_id,
+                frag_id: (pos / 100) as u32,
+                live_row: (pos % 100) as u32,
+            })?;
+        }
+        assert!(sorter.spilled_runs() >= 11);
+        let spill_path = sorter
+            .spill_dir_path()
+            .context("expected spill dir")?
+            .to_path_buf();
+        assert!(spill_path.exists());
+        // A killed build skips the RAII cleanup, so the next build's sweep must
+        // recognise the directory by name, and only for its own store.
+        let name = spill_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("spill dir name")?;
+        assert!(is_orphan_temp(name, "sort"), "not sweepable: {name}");
+        assert!(!is_orphan_temp(name, "other"));
+
+        let mut stream = sorter.finish()?;
+        let mut window = Vec::new();
+        let mut prev = None;
+        let mut count = 0u64;
+        while stream.next_window(&mut window, 173)? > 0 {
+            for loc in &window {
+                if let Some(p) = prev {
+                    assert!(p < loc.row_id, "out of order: {p} >= {}", loc.row_id);
+                }
+                prev = Some(loc.row_id);
+                count += 1;
+            }
+        }
+        assert_eq!(count, n);
+        drop(stream);
+        assert!(
+            !spill_path.exists(),
+            "spill temp dir must be cleaned up on normal drop"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_locator_sort_cleans_temp_dir_on_error_drop() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        // Case 1: drop sorter mid-Pass-1 (simulating Pass 1 error).
+        let spill_pass1 = {
+            let mut sorter = ExternalLocatorSort::with_chunk_rows(&sort_target(&dir), 16);
+            for i in 0..40u64 {
+                sorter.push(RowLocator {
+                    row_id: 40 - i,
+                    frag_id: 0,
+                    live_row: i as u32,
+                })?;
+            }
+            let p = sorter
+                .spill_dir_path()
+                .context("expected spill dir in pass 1")?
+                .to_path_buf();
+            assert!(p.exists());
+            p
+        };
+        assert!(
+            !spill_pass1.exists(),
+            "spill temp dir must be cleaned when ExternalLocatorSort is dropped on error"
+        );
+
+        // Case 2: drop LocatorStream mid-Pass-2 (simulating Pass 2 error).
+        let spill_pass2 = {
+            let mut sorter = ExternalLocatorSort::with_chunk_rows(&sort_target(&dir), 16);
+            for i in 0..40u64 {
+                sorter.push(RowLocator {
+                    row_id: 40 - i,
+                    frag_id: 0,
+                    live_row: i as u32,
+                })?;
+            }
+            let mut stream = sorter.finish()?;
+            let p = stream
+                .spill_dir_path()
+                .context("expected spill dir in pass 2")?
+                .to_path_buf();
+            assert!(p.exists());
+            let _ = stream.next().transpose()?;
+            p
+        };
+        assert!(
+            !spill_pass2.exists(),
+            "spill temp dir must be cleaned when LocatorStream is dropped early"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn external_locator_sort_10k_byte_parity_with_row_meta_map_build() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let n = 10_000usize;
+        let mut entries: Vec<RowMetaEntry> = (0..n)
+            .map(|i| RowMetaEntry {
+                row_id: (i as u64) * 2 + 10,
+                session_id: format!("sess-{:04}", i % 128),
+                message_id: format!("msg-{i:06}"),
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                project: format!("proj-{}", i % 11),
+                source_agent: format!("agent-{}", i % 5),
+                timestamp_micros: 1_700_000_000_000_000 + (i as i64) * 1_000,
+                search_text: format!("synthetic message body {i} with repeated tokens"),
+            })
+            .collect();
+
+        // Shuffle into disordered fragment layout.
+        let mut rng = fastrand::Rng::with_seed(0xdead_beef_9999);
+        rng.shuffle(&mut entries);
+
+        let baseline_path = dir.path().join("baseline.rmm");
+        RowMetaMap::build(&baseline_path, 42, entries.clone())?;
+
+        // Run through ExternalLocatorSort with chunk_rows=1_500 (7 spilled runs)
+        // and hydrate in 1_024-row windows into RowMetaBuilder.
+        let sorted_path = dir.path().join("external.rmm");
+        let mut sorter = ExternalLocatorSort::with_chunk_rows(&sort_target(&dir), 1_500);
+        for (pos, entry) in entries.iter().enumerate() {
+            sorter.push(RowLocator {
+                row_id: entry.row_id,
+                frag_id: (pos / 500) as u32,
+                live_row: (pos % 500) as u32,
+            })?;
+        }
+        assert!(sorter.spilled_runs() >= 6);
+        let spill_path = sorter
+            .spill_dir_path()
+            .context("expected spill dir")?
+            .to_path_buf();
+        let mut stream = sorter.finish()?;
+
+        let mut builder = RowMetaBuilder::new(&sorted_path, 42, entries.len())?;
+        let mut window = Vec::new();
+        while stream.next_window(&mut window, 1_024)? > 0 {
+            for loc in &window {
+                let pos = (loc.frag_id as usize) * 500 + (loc.live_row as usize);
+                builder.push(entries[pos].as_row())?;
+            }
+        }
+        drop(stream);
+        assert!(!spill_path.exists());
+        builder.finish()?;
+
+        let baseline_bytes = std::fs::read(&baseline_path)?;
+        let external_bytes = std::fs::read(&sorted_path)?;
+        assert_eq!(
+            baseline_bytes, external_bytes,
+            "external sort + RowMetaBuilder output must be byte-for-byte identical to RowMetaMap::build"
+        );
+        Ok(())
     }
 }

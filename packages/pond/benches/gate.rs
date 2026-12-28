@@ -88,18 +88,21 @@ const SCRATCH_LEAF: &str = "benchw";
 
 const DEFAULT_SCENARIOS: &str = "sync-noop-local sync-incremental rowmap-build-cold \
     mcp-query-growth ingest-large-session search-query-latency ingest-throughput \
-    serve-sync-retention sync-under-contention rowmap-build-cold-partial-embed";
+    serve-sync-retention sync-under-contention rowmap-build-cold-partial-embed \
+    rowmap-build-cold-disordered";
 
 /// Scenarios that RUN and get a row, but whose memory numbers gate nothing yet.
 /// Over ten interleaved ci runs the two small-allocation scenarios swing several
 /// times wider than the 20% threshold (peak heap: 139% on sync-under-contention,
 /// 19% on ingest-throughput), so a threshold there would fire on noise and teach
-/// people to ignore the gate. The other three are tighter than that already
+/// people to ignore the gate. Three others are tighter than that already
 /// (0.1-7%) and wait only for enough committed rows to say what "normal" is.
+/// `rowmap-build-cold-disordered` has no committed rows yet.
 /// Phase 2 promotes a scenario by deleting it from this list; `RECORD_ONLY=` in
 /// the environment (empty, not unset) rehearses that by gating every scenario.
 const DEFAULT_RECORD_ONLY: &str = "search-query-latency ingest-throughput \
-    serve-sync-retention sync-under-contention rowmap-build-cold-partial-embed";
+    serve-sync-retention sync-under-contention rowmap-build-cold-partial-embed \
+    rowmap-build-cold-disordered";
 
 /// Gated on the non-record-only scenarios, as a percentage.
 const GATED_METRICS: [&str; 2] = ["peak_rss_kb", "peak_heap_bytes"];

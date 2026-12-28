@@ -23,8 +23,9 @@
 //! | `serve-sync-retention`| serve-like prewarm + sync, then a settling pause | a map or buffer pinned after sync ends |
 //! | `sync-under-contention`| sync while the rowmap build lock is held       | the trailing-oracle path's cost |
 //! | `rowmap-build-cold-partial-embed` | cold build after scattered embed windows | a cold build that stops streaming (`scan_fallbacks`) |
+//! | `rowmap-build-cold-disordered` | cold build on guaranteed interleaved fragments | bounded-memory external sort fallback (`scan_fallbacks > 0`) |
 //!
-//! The last five are RECORD-ONLY: they run in the gate and append rows, but
+//! The last six are RECORD-ONLY: they run in the gate and append rows, but
 //! `gate --check` judges none of their *memory* numbers - peak RSS and peak
 //! heap included - because the gate's `RECORD_ONLY` list carves them out.
 //! Phase 1 gathers the spread; phase 2 derives a threshold from the committed
@@ -1128,6 +1129,62 @@ async fn scenario_rowmap_build_cold_partial_embed(profile: Profile) -> Result<(P
     ))
 }
 
+/// Cold build over a store guaranteed to trigger the disordered fallback
+/// (`scan_fallbacks > 0`) at every profile size: ingests multiple fragments and
+/// issues a single scattered `merge_update` spanning the first and last
+/// fragments so the rewritten fragment's live row ids interleave with the
+/// middle fragments. Measures peak heap / RSS of the external-sort fallback.
+async fn scenario_rowmap_build_cold_disordered(profile: Profile) -> Result<(Probe, Value)> {
+    let scratch = tempfile::tempdir().context("scratch store dir")?;
+    let cache = tempfile::tempdir().context("scratch rowmap cache")?;
+    let messages = profile.messages;
+    {
+        let store = Store::open_local(scratch.path()).await?;
+        ingest_batched(
+            &store,
+            (0..profile.sessions).map(|index| session_events(index, messages)),
+        )
+        .await?;
+        let dim = pond::sessions::embedding_dim();
+        let total = profile.sessions * messages;
+        let mut scattered = Vec::with_capacity(64);
+        for row in (0..32.min(total)).chain(total.saturating_sub(32)..total) {
+            let session = session_id(row / messages);
+            scattered.push(EmbeddedMessage {
+                id: format!("{session}-msg-{}", row % messages),
+                session_id: session,
+                vector: vec![(row % 97) as f32 / 97.0; dim],
+            });
+        }
+        store.write_embeddings(&scattered).await?;
+    }
+
+    let store = Store::open_local(scratch.path()).await?;
+    let fragments = store.dataset(Table::Messages).await?.get_fragments().len();
+    let (_, messages_in_store, _) = store.row_counts().await?;
+    let fallbacks_before = rowmap_scan_fallbacks();
+    let probe = Probe::begin();
+    store.ensure_rowmap(cache.path()).await?;
+    let fallbacks = rowmap_scan_fallbacks() - fallbacks_before;
+    if fallbacks == 0 {
+        bail!("rowmap-build-cold-disordered did not exercise the disordered fallback");
+    }
+    let entries = store.rowmap_snapshot().map_or(0, |set| set.len());
+    if entries != messages_in_store {
+        bail!("rowmap holds {entries} entries for {messages_in_store} messages");
+    }
+    Ok((
+        probe,
+        json!({
+            "rowmap_entries": entries,
+            "sessions": profile.sessions,
+            "messages_per_session": messages,
+            "message_fragments": fragments,
+            "scan_fallbacks": fallbacks,
+        }),
+    ))
+}
+
 /// Hold the rowmap build lock the way a concurrent builder would: the same
 /// `flock` on the same path `Store::extend_rowmap_coordinated` takes. `flock`
 /// is per open file description, so this conflicts with a build in this very
@@ -1268,11 +1325,14 @@ async fn main() -> Result<()> {
         "rowmap-build-cold-partial-embed" => {
             close(scenario_rowmap_build_cold_partial_embed(profile).await?)
         }
+        "rowmap-build-cold-disordered" => {
+            close(scenario_rowmap_build_cold_disordered(profile).await?)
+        }
         other => bail!(
             "unknown scenario {other:?}; expected sync-noop-local|sync-incremental|\
              rowmap-build-cold|mcp-query-growth|ingest-large-session|search-query-latency|\
              ingest-throughput|serve-sync-retention|sync-under-contention|\
-             rowmap-build-cold-partial-embed"
+             rowmap-build-cold-partial-embed|rowmap-build-cold-disordered"
         ),
     };
 
