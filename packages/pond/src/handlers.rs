@@ -1902,28 +1902,21 @@ mod search_handler {
                     .push(hit.meta.message_id.clone());
             }
         }
-        // Per-session parts scans are independent S3 round trips - run them
-        // concurrently, not in a sequential await loop (latency would sum).
-        let summary_futs = user_ids_by_session
-            .iter()
-            .map(|(session_id, message_ids)| async move {
-                store
-                    .summary_parts_for_messages(session_id, message_ids)
-                    .await
-                    .map_err(map_storage)
-            });
-        let mut summaries: HashMap<(String, String), Vec<PartSummary>> = HashMap::new();
-        for parts_by_message in futures::future::try_join_all(summary_futs).await? {
-            for (key, parts) in parts_by_message {
-                summaries.insert(
-                    key,
-                    parts
-                        .iter()
-                        .filter_map(|part| PartSummary::for_kind(&part.kind))
-                        .collect(),
-                );
-            }
-        }
+        // One parts scan for every session in the result: a scan per session is
+        // an S3 round trip each, and concurrent searches multiply them.
+        let summaries: HashMap<(String, String), Vec<PartSummary>> = store
+            .summary_parts_for_sessions(&user_ids_by_session)
+            .await
+            .map_err(map_storage)?
+            .into_iter()
+            .map(|(key, parts)| {
+                let summaries = parts
+                    .iter()
+                    .filter_map(|part| PartSummary::for_kind(&part.kind))
+                    .collect();
+                (key, summaries)
+            })
+            .collect();
 
         let mut groups: BTreeMap<String, Acc> = BTreeMap::new();
         for hit in scored {
