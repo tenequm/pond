@@ -69,6 +69,69 @@ fn verbose_logging_never_reaches_stdout() {
     }
 }
 
+/// The stdio transport must carry only JSON-RPC, even during startup and shutdown.
+#[tokio::test]
+async fn stdio_mcp_keeps_logs_off_stdout() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let temp = TempDir::new().expect("temp dir");
+    let store_path = temp.path().join("store");
+    pond::sessions::Store::open_local(&store_path)
+        .await
+        .expect("seed store");
+    let mut child = tokio::process::Command::from(sandboxed_pond(&temp))
+        .env("POND_STORAGE_PATH", store_path)
+        .env("RUST_LOG", "info")
+        .args(["serve", "--transport", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn pond serve");
+    let mut stdin = child.stdin.take();
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let exchange = async move {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "stdio-test", "version": "0"}}
+        });
+        stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("send initialize");
+        while let Some(line) = lines.next_line().await.expect("read stdout") {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let frame: serde_json::Value = serde_json::from_str(&line).expect("JSON-RPC on stdout");
+            assert_eq!(frame["jsonrpc"], "2.0", "{line}");
+            if frame["id"] == 1 {
+                assert!(frame["result"].is_object(), "{line}");
+                // Close stdin only after the response, then check stdout through EOF.
+                drop(stdin.take().expect("duplicate initialize response"));
+            } else {
+                assert!(frame["method"].is_string(), "{line}");
+            }
+        }
+        assert!(stdin.is_none(), "missing initialize response");
+    };
+    // Drain stderr concurrently so logging cannot fill its pipe and block the server.
+    let ((), output) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(exchange, child.wait_with_output())
+    })
+    .await
+    .expect("stdio exchange timed out");
+    let output = output.expect("wait for pond serve");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "pond serve failed: {stderr}");
+    assert!(stderr.contains("INFO"), "no info logs on stderr: {stderr}");
+}
+
 /// `pond completions zsh | head` once aborted through human_panic, because
 /// clap_complete unwraps its writes. A reader that hung up is ordinary Unix:
 /// exit 0 and say nothing.
