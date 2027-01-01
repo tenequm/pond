@@ -159,13 +159,13 @@ SQL_SCHEMA = {
 
 
 def _resolve_source_agent(sources: list[str]) -> str | None:
-    """pond's source_agent filter takes one source. "*" opts into the whole corpus."""
+    """pond's source_agent filter takes one source. "*" omits the source filter."""
     if not sources or "*" in sources:
         return None
     if len(sources) > 1:
         logger.warning(
             "pond source_agent filter takes a single source; using the first of %s "
-            '(add "*" to search the whole corpus)',
+            '(use "*" to search main sessions across harnesses by default)',
             sources,
         )
     return sources[0]

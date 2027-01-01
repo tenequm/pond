@@ -119,7 +119,7 @@ plugins:
         mode: managed          # default; plugin spawns and supervises pond
         syncIntervalMinutes: 5  # passed to pond's in-serve sync scheduler
         # binaryPath: /usr/local/bin/pond
-      sources: ["hermes"]       # pond source_agent filter; ["*"] = whole corpus
+      sources: ["hermes"]       # ["*"] searches across harnesses
 ```
 
 - **managed** (default): the plugin locates `pond` and supervises
@@ -139,11 +139,13 @@ plugins:
         headers: { Authorization: "Bearer ..." }
   ```
 
-`sources` maps to pond_search's `source_agent` filter, which matches a source
-whose value equals the entry OR starts with `<entry>/` - so `"hermes"` covers
-`hermes` plus `hermes/subagent`, `hermes/cron`. `["*"]` omits the filter (whole
-cross-harness corpus). pond's filter takes a single source: with several entries
-the plugin forwards the first.
+`sources` sets the `source_agent` filter for `pond_search`. Search excludes
+subpaths by default, so `["hermes"]` returns only main Hermes sessions.
+Use `["hermes/subagent"]` or `["hermes/cron"]` to search that kind explicitly.
+`["*"]` omits the filter and searches main sessions across harnesses.
+If the list contains `"*"`, it takes precedence. Otherwise the plugin forwards
+only the first entry. An explicit `session_id` also lifts the default subpath
+exclusion within the selected source.
 
 ## v1 scoping
 
