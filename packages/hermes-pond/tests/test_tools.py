@@ -62,6 +62,17 @@ def test_search_caps_limit_and_empty_query_errors():
     assert len(caller.calls) == 1
 
 
+def test_multiple_sources_keep_the_first_subpath_and_explain_the_wildcard(caplog):
+    caller = RecordingCaller()
+    handlers = make_handlers(caller, sources=["hermes/cron", "hermes/subagent"])
+    _schema, handle = handlers["pond_search"]
+
+    handle({"query": "scheduled job"})
+
+    assert caller.calls[0][1]["source_agent"] == "hermes/cron"
+    assert "main sessions" in caplog.text
+
+
 def test_star_source_omits_source_agent_filter():
     caller = RecordingCaller()
     handlers = make_handlers(caller, sources=["*"])

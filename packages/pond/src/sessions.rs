@@ -5032,19 +5032,8 @@ impl std::fmt::Display for IngestError {
                 attempted,
             } => write!(
                 formatter,
-                // Deliberately names no remedy. `pond erase` was the one this
-                // used to give, and spec.md 7.6 now records why it is wrong:
-                // the resurrection denylist (5.4) blocks the re-sync a relabel
-                // would need, so erasing a mislabelled session deletes it
-                // instead of repairing it. Correcting a stored label is a
-                // migration the specification does not yet define, and an
-                // operator acting on this line must not lose a session to a
-                // cosmetic disagreement.
                 "session {session_id} {field} is immutable: stored {stored:?}, attempted \
-                 {attempted:?} - the rows are written under the stored value. If the attempted \
-                 value is the correct one, the stored row predates a change in how the adapter \
-                 derives it; there is no supported way to relabel it in place yet, and erasing \
-                 the session does NOT repair it (spec.md 5.4 blocks the re-sync)",
+                 {attempted:?} - pond cannot relabel a stored session in place",
             ),
         }
     }
@@ -7443,6 +7432,26 @@ mod tests {
         validator.finish(&store).await?;
         assert_eq!(validator.buffered_bytes, 0);
         Ok(())
+    }
+
+    #[test]
+    fn immutable_label_warning_reports_the_conflict_without_an_erase_command() {
+        let stored = synthetic_session("label-conflict");
+        let mut incoming = stored.clone();
+        incoming.source_agent = "codex".to_owned();
+
+        let warning = ensure_immutable_match(&stored, &incoming)
+            .unwrap_err()
+            .to_string();
+
+        assert!(warning.contains("source_agent"), "{warning}");
+        assert!(warning.contains("stored \"claude-code\""), "{warning}");
+        assert!(warning.contains("attempted \"codex\""), "{warning}");
+        assert!(warning.contains("relabel"), "{warning}");
+        assert!(
+            !warning.contains("erase") && !warning.contains("erasing"),
+            "{warning}"
+        );
     }
 
     /// A partial flush writes its message rows under the stored labels but no
